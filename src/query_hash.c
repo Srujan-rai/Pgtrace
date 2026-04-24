@@ -48,6 +48,8 @@ find_entry(uint64 fingerprint)
         uint64 idx = (bucket + i) % PGTRACE_HASH_TABLE_SIZE;
         QueryStats *entry = &pgtrace_query_hash->entries[idx];
 
+        /* Safe to stop here only because entries are never individually invalidated;
+         * only pgtrace_hash_reset() clears the table, so probe chains have no gaps. */
         if (!entry->valid)
             return NULL;
 

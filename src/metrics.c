@@ -104,8 +104,12 @@ PGDLLEXPORT Datum pgtrace_internal_metrics(PG_FUNCTION_ARGS)
 typedef struct PgTraceLatencyState
 {
     uint64 counts[PGTRACE_BUCKETS];
-    int32 upper_ms[PGTRACE_BUCKETS];
+    char labels[PGTRACE_BUCKETS][16];
 } PgTraceLatencyState;
+
+static const char * const pgtrace_bucket_labels[PGTRACE_BUCKETS] = {
+    "0-5ms", "5-10ms", "10-50ms", "50-100ms", "100-500ms", ">500ms"
+};
 
 PG_FUNCTION_INFO_V1(pgtrace_internal_latency);
 
@@ -118,7 +122,7 @@ PGDLLEXPORT Datum pgtrace_internal_latency(PG_FUNCTION_ARGS)
     {
         MemoryContext oldcontext;
         TupleDesc tupdesc;
-        static const int32 upper_ms[PGTRACE_BUCKETS] = {5, 10, 50, 100, 500, -1};
+        int k;
 
         funcctx = SRF_FIRSTCALL_INIT();
         oldcontext = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
@@ -131,7 +135,8 @@ PGDLLEXPORT Datum pgtrace_internal_latency(PG_FUNCTION_ARGS)
         funcctx->tuple_desc = BlessTupleDesc(tupdesc);
 
         state = palloc0(sizeof(PgTraceLatencyState));
-        memcpy(state->upper_ms, upper_ms, sizeof(upper_ms));
+        for (k = 0; k < PGTRACE_BUCKETS; k++)
+            strlcpy(state->labels[k], pgtrace_bucket_labels[k], sizeof(state->labels[k]));
 
         if (pgtrace_metrics)
         {
@@ -155,11 +160,11 @@ PGDLLEXPORT Datum pgtrace_internal_latency(PG_FUNCTION_ARGS)
         bool nulls[2] = {false, false};
         int i = funcctx->call_cntr;
         HeapTuple tuple;
+        MemoryContext oldcxt;
 
-        if (state->upper_ms[i] < 0)
-            nulls[0] = true;
-        else
-            values[0] = Int32GetDatum(state->upper_ms[i]);
+        oldcxt = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
+        values[0] = PointerGetDatum(cstring_to_text(state->labels[i]));
+        MemoryContextSwitchTo(oldcxt);
 
         values[1] = UInt64GetDatum(state->counts[i]);
 
@@ -374,7 +379,17 @@ PGDLLEXPORT Datum pgtrace_internal_failing_queries(PG_FUNCTION_ARGS)
 
         values[0] = UInt64GetDatum(entry->fingerprint);
 
-        snprintf(sqlstate_str, sizeof(sqlstate_str), "%05u", entry->sqlstate);
+        /* Unpack the 6-bit-per-char SQLSTATE encoding back into the 5-char string */
+        {
+            unsigned int packed = entry->sqlstate;
+            int k;
+            for (k = 4; k >= 0; k--)
+            {
+                sqlstate_str[k] = (char)((packed & 0x3F) + '0');
+                packed >>= 6;
+            }
+            sqlstate_str[5] = '\0';
+        }
 
         oldcxt = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
         values[1] = PointerGetDatum(cstring_to_text(sqlstate_str));
@@ -450,16 +465,21 @@ PGDLLEXPORT Datum pgtrace_internal_slow_queries(PG_FUNCTION_ARGS)
 
     if (funcctx->call_cntr < funcctx->max_calls)
     {
-        Datum values[7];
-        bool nulls[7] = {false, false, false, false, false, false, false};
+        Datum values[6];
+        bool nulls[6] = {false, false, false, false, false, false};
         HeapTuple tuple;
         SlowQueryEntry *entry = &snapshot[funcctx->call_cntr];
+        MemoryContext oldcxt;
 
         values[0] = UInt64GetDatum(entry->fingerprint);
         values[1] = Float8GetDatum(entry->duration_ms);
         values[2] = TimestampTzGetDatum(entry->timestamp);
-        values[3] = CStringGetDatum(entry->application_name);
-        values[4] = CStringGetDatum(entry->user);
+
+        oldcxt = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
+        values[3] = PointerGetDatum(cstring_to_text(entry->application_name));
+        values[4] = PointerGetDatum(cstring_to_text(entry->user));
+        MemoryContextSwitchTo(oldcxt);
+
         values[5] = Int64GetDatum(entry->rows_processed);
 
         tuple = heap_form_tuple(funcctx->tuple_desc, values, nulls);

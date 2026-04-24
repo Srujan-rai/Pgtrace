@@ -20,12 +20,13 @@ CREATE VIEW pgtrace_latency_histogram AS
 SELECT * FROM pgtrace_internal_latency()
 ORDER BY
   CASE bucket
-    WHEN '0-1ms' THEN 1
-    WHEN '1-10ms' THEN 2
-    WHEN '10-100ms' THEN 3
-    WHEN '100-1000ms' THEN 4
-    WHEN '1000-10000ms' THEN 5
-    ELSE 6
+    WHEN '0-5ms' THEN 1
+    WHEN '5-10ms' THEN 2
+    WHEN '10-50ms' THEN 3
+    WHEN '50-100ms' THEN 4
+    WHEN '100-500ms' THEN 5
+    WHEN '>500ms' THEN 6
+    ELSE 7
   END;
 
 /* Per-query stats view with alien detection, context propagation, and percentiles */

@@ -11,20 +11,25 @@
 static ExecutorStart_hook_type prev_ExecutorStart = NULL;
 static ExecutorEnd_hook_type prev_ExecutorEnd = NULL;
 
-static TimestampTz query_start_time;
-static uint64 current_fingerprint = 0;
+#define PGTRACE_MAX_EXECUTOR_DEPTH 32
+
+static int executor_depth = 0;
+static TimestampTz start_times[PGTRACE_MAX_EXECUTOR_DEPTH];
+static uint64 fingerprints[PGTRACE_MAX_EXECUTOR_DEPTH];
 
 static void
 pgtrace_ExecutorStart(QueryDesc *queryDesc, int eflags)
 {
-    query_start_time = GetCurrentTimestamp();
-
-    if (queryDesc->sourceText)
-        current_fingerprint = pgtrace_compute_fingerprint(queryDesc->sourceText);
-    else
-        current_fingerprint = 0;
-
-    pgtrace_set_current_fingerprint(current_fingerprint);
+    if (executor_depth < PGTRACE_MAX_EXECUTOR_DEPTH)
+    {
+        start_times[executor_depth] = GetCurrentTimestamp();
+        if (queryDesc->sourceText)
+            fingerprints[executor_depth] = pgtrace_compute_fingerprint(queryDesc->sourceText);
+        else
+            fingerprints[executor_depth] = 0;
+        pgtrace_set_current_fingerprint(fingerprints[executor_depth]);
+    }
+    executor_depth++;
 
     if (prev_ExecutorStart)
         prev_ExecutorStart(queryDesc, eflags);
@@ -46,15 +51,36 @@ pgtrace_ExecutorEnd(QueryDesc *queryDesc)
     int64 rows_returned;
     int64 rows_scanned;
     PlanState *plan_state;
+    TimestampTz start;
+    uint64 fp;
+
+    executor_depth--;
+
+    if (executor_depth >= 0 && executor_depth < PGTRACE_MAX_EXECUTOR_DEPTH)
+    {
+        start = start_times[executor_depth];
+        fp = fingerprints[executor_depth];
+    }
+    else
+    {
+        start = GetCurrentTimestamp();
+        fp = 0;
+    }
 
     end = GetCurrentTimestamp();
 
-    TimestampDifference(query_start_time, end, &secs, &usecs);
+    TimestampDifference(start, end, &secs, &usecs);
     ms = secs * 1000 + usecs / 1000;
 
     pgtrace_record_query(ms, false);
 
-    if (current_fingerprint != 0)
+    /* Restore the parent query's fingerprint for error attribution */
+    if (executor_depth > 0 && executor_depth <= PGTRACE_MAX_EXECUTOR_DEPTH)
+        pgtrace_set_current_fingerprint(fingerprints[executor_depth - 1]);
+    else
+        pgtrace_set_current_fingerprint(0);
+
+    if (fp != 0)
     {
         app_name = application_name ? application_name : "";
         user_name = GetUserNameFromId(GetUserId(), false);
@@ -67,7 +93,7 @@ pgtrace_ExecutorEnd(QueryDesc *queryDesc)
         {
             plan_state = queryDesc->planstate;
 
-                       if (plan_state->instrument)
+            if (plan_state->instrument)
             {
                 rows_scanned = plan_state->instrument->tuplecount;
             }
@@ -77,13 +103,13 @@ pgtrace_ExecutorEnd(QueryDesc *queryDesc)
             }
         }
 
-        pgtrace_hash_record(current_fingerprint, (double)ms, false,
+        pgtrace_hash_record(fp, (double)ms, false,
                             app_name, user_name, db_name, req_id,
                             rows_scanned, rows_returned);
 
         if (ms > pgtrace_slow_query_ms)
         {
-            pgtrace_slow_query_record(current_fingerprint, (double)ms,
+            pgtrace_slow_query_record(fp, (double)ms,
                                       app_name, user_name, rows_returned);
         }
 
@@ -110,7 +136,7 @@ pgtrace_ExecutorEnd(QueryDesc *queryDesc)
                 break;
             }
 
-            pgtrace_audit_record(current_fingerprint, op_type,
+            pgtrace_audit_record(fp, op_type,
                                  user_name, db_name, rows_returned, (double)ms);
         }
     }
