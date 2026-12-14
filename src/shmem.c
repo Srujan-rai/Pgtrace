@@ -1,6 +1,7 @@
 #include <postgres.h>
 #include "pgtrace.h"
 #include "storage/shmem.h"
+#include "storage/lwlock.h"
 
 PgTraceMetrics *pgtrace_metrics = NULL;
 
@@ -32,6 +33,11 @@ void pgtrace_shmem_startup(void)
     if (!found)
     {
         memset(pgtrace_metrics, 0, sizeof(PgTraceMetrics));
+        /* The embedded lock must be initialised: a zeroed LWLock works only until
+         * two backends contend, then waiters are never woken. Borrow the tranche
+         * registered by RequestNamedLWLockTranche("pgtrace", 1). */
+        LWLockInitialize(&pgtrace_metrics->lock,
+                         GetNamedLWLockTranche("pgtrace")->lock.tranche);
         pgtrace_metrics->start_time = GetCurrentTimestamp();
     }
 

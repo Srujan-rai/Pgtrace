@@ -1,3 +1,5 @@
+DROP ROLE IF EXISTS regress_pgtrace_plain;
+DROP ROLE IF EXISTS regress_pgtrace_stats;
 SELECT pgtrace_reset();
 CREATE ROLE regress_pgtrace_plain;
 CREATE ROLE regress_pgtrace_stats;

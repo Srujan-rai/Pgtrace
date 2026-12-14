@@ -1,0 +1,23 @@
+services:
+  db:
+    build: .
+    environment:
+      POSTGRES_PASSWORD: pgtrace
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  load:
+    image: postgres:16
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      PGPASSWORD: pgtrace
+    command: >
+      bash -c "pgbench -h db -U postgres -i -s 10 postgres &&
+      pgbench -h db -U postgres -c 4 -T 3600 -S postgres"
