@@ -98,3 +98,24 @@ if ! tail -n +"$((LOGLINES + 1))" "$LOG" | grep 'pgtrace' | grep -q 'ignoring'; 
     tail -n 50 "$LOG" >&2
     exit 1
 fi
+
+# Lowered pgtrace.max_queries across a restart: load stops at capacity, LOGs the
+# skip, and keeps the most-called entries (the file is written hottest first).
+for i in $(seq 1 150); do printf 'SELECT %s;\n' "$(seq -s, 1 "$i")"; done \
+    | psql -U postgres -q >/dev/null
+for i in 1 2 3; do psql -U postgres -qc 'SELECT count(*) AS hot_marker FROM pg_namespace' >/dev/null; done
+pg_ctlcluster "$PGVER" "$CLUSTER" stop
+echo 'pgtrace.max_queries = 100' >> "$CONF"
+LOGLINES=$(wc -l < "$LOG")
+pg_ctlcluster "$PGVER" "$CLUSTER" start
+OK=$(psql -U postgres -Atc "SELECT pgtrace_query_count() BETWEEN 1 AND 100,
+    EXISTS (SELECT 1 FROM pgtrace_query_stats WHERE query LIKE '%AS hot_marker%')")
+if [ "$OK" != "t|t" ]; then
+    echo "ci.sh: load with lowered max_queries: got '$OK', want 't|t'" >&2
+    exit 1
+fi
+if ! tail -n +"$((LOGLINES + 1))" "$LOG" | grep 'pgtrace' | grep -q 'skipped'; then
+    echo "ci.sh: no 'pgtrace ... skipped' LOG line after lowering max_queries" >&2
+    tail -n 50 "$LOG" >&2
+    exit 1
+fi

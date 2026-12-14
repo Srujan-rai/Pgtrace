@@ -578,33 +578,60 @@ pgtrace_hash_evicted(void)
 /*
  * Copies up to max valid entries into out and their texts into texts (max slots of
  * pgtrace_max_query_text_len bytes each, NUL-terminated), under the shared lock.
- * Returns the number copied. For the dump file: the caller does its I/O after this
- * returns, never under the lock.
+ * Sets *n to the number copied. For the dump file: the caller does its I/O after this
+ * returns, never under the lock. With nowait, returns false (copying nothing) if the
+ * lock is not immediately free: the postmaster has no PGPROC and must never wait.
  */
-uint32
-pgtrace_hash_snapshot(QueryStats *out, char *texts, uint32 max)
+static bool
+hash_snapshot(QueryStats *out, char *texts, uint32 max, bool nowait, uint32 *n)
 {
     LWLock *lock;
-    uint32 n = 0;
+    Size tlen = (Size)pgtrace_max_query_text_len;
     uint32 i;
 
+    *n = 0;
     if (!pgtrace_query_hash)
-        return 0;
+        return true;
 
     lock = hash_lock();
-    LWLockAcquire(lock, LW_SHARED);
-    for (i = 0; i < hash_table_size && n < max; i++)
+    if (nowait)
     {
+        if (!LWLockConditionalAcquire(lock, LW_SHARED))
+            return false;
+    }
+    else
+        LWLockAcquire(lock, LW_SHARED);
+    for (i = 0; i < hash_table_size && *n < max; i++)
+    {
+        char *dst;
+
         if (!hash_entries[i].valid)
             continue;
-        memcpy(&out[n], &hash_entries[i], sizeof(QueryStats));
-        strlcpy(texts + (Size)n * (Size)pgtrace_max_query_text_len,
-                pgtrace_hash_entry_text(i), (Size)pgtrace_max_query_text_len);
-        n++;
+        memcpy(&out[*n], &hash_entries[i], sizeof(QueryStats));
+        /* Whole slot, then terminate: robust even against a torn slot. */
+        dst = texts + (Size)(*n) * tlen;
+        memcpy(dst, pgtrace_hash_entry_text(i), tlen);
+        dst[tlen - 1] = '\0';
+        (*n)++;
     }
     LWLockRelease(lock);
 
+    return true;
+}
+
+uint32
+pgtrace_hash_snapshot(QueryStats *out, char *texts, uint32 max)
+{
+    uint32 n;
+
+    hash_snapshot(out, texts, max, false, &n);
     return n;
+}
+
+bool
+pgtrace_hash_snapshot_nowait(QueryStats *out, char *texts, uint32 max, uint32 *n)
+{
+    return hash_snapshot(out, texts, max, true, n);
 }
 
 /*

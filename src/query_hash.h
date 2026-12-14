@@ -8,6 +8,8 @@
 #define PGTRACE_NAME_LEN 64       /* app name / database fields */
 #define PGTRACE_LATENCY_BUCKETS 100
 
+/* Written raw to the dump file: changing this struct's layout requires bumping
+ * PGTRACE_DUMP_FORMAT in persist.c (the size check misses same-size changes). */
 typedef struct QueryStats
 {
     uint64 fingerprint;
@@ -75,4 +77,5 @@ uint64 pgtrace_hash_evicted(void);
 void pgtrace_hash_reset(void);
 double pgtrace_hash_get_baseline_latency(void);
 uint32 pgtrace_hash_snapshot(QueryStats *out, char *texts, uint32 max);
+bool pgtrace_hash_snapshot_nowait(QueryStats *out, char *texts, uint32 max, uint32 *n);
 bool pgtrace_hash_insert_loaded(const QueryStats *e, const char *text, int text_len);

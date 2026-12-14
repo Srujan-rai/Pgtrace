@@ -169,22 +169,48 @@ pgtrace_known_reset(void)
     LWLockRelease(lock);
 }
 
+/*
+ * Copies up to max entries into out under the shared lock; sets *n. With nowait,
+ * returns false (copying nothing) if the lock is not immediately free: the
+ * postmaster has no PGPROC and must never wait.
+ */
+static bool
+known_snapshot(KnownEntry *out, uint32 max, bool nowait, uint32 *n)
+{
+    LWLock *lock;
+    uint32 i;
+
+    *n = 0;
+    if (!pgtrace_known)
+        return true;
+    lock = known_lock();
+    if (nowait)
+    {
+        if (!LWLockConditionalAcquire(lock, LW_SHARED))
+            return false;
+    }
+    else
+        LWLockAcquire(lock, LW_SHARED);
+    for (i = 0; i < known_table_size && *n < max; i++)
+        if (known_slots[i].fingerprint != 0)
+            out[(*n)++] = known_slots[i];
+    LWLockRelease(lock);
+    return true;
+}
+
 uint32
 pgtrace_known_snapshot(KnownEntry *out, uint32 max)
 {
-    LWLock *lock;
-    uint32 n = 0;
-    uint32 i;
+    uint32 n;
 
-    if (!pgtrace_known)
-        return 0;
-    lock = known_lock();
-    LWLockAcquire(lock, LW_SHARED);
-    for (i = 0; i < known_table_size && n < max; i++)
-        if (known_slots[i].fingerprint != 0)
-            out[n++] = known_slots[i];
-    LWLockRelease(lock);
+    known_snapshot(out, max, false, &n);
     return n;
+}
+
+bool
+pgtrace_known_snapshot_nowait(KnownEntry *out, uint32 max, uint32 *n)
+{
+    return known_snapshot(out, max, true, n);
 }
 
 bool
