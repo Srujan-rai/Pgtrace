@@ -238,11 +238,45 @@ evict_entries_locked(void)
 }
 
 /*
+ * Evicts the single entry with the fewest calls (ties: oldest last_seen) with a
+ * linear scan. Caller holds the hash lock exclusively. Lock-only and allocation-free,
+ * for the error path. Returns false when the table is empty.
+ */
+static bool
+evict_one_locked(void)
+{
+    uint32 victim = 0;
+    bool found = false;
+    uint32 i;
+
+    for (i = 0; i < hash_table_size; i++)
+    {
+        QueryStats *e = &hash_entries[i];
+
+        if (!e->valid)
+            continue;
+        if (!found || e->calls < hash_entries[victim].calls ||
+            (e->calls == hash_entries[victim].calls &&
+             e->last_seen < hash_entries[victim].last_seen))
+        {
+            victim = i;
+            found = true;
+        }
+    }
+
+    if (!found)
+        return false;
+    delete_entry_locked(victim);
+    pgtrace_query_hash->evicted++;
+    return true;
+}
+
+/*
  * Returns the entry for fingerprint, creating it when absent. When the table already
- * holds pgtrace_max_queries entries, a new fingerprint evicts least-used entries if
- * allow_evict (normal path), else counts a drop and returns NULL (error path: no
- * palloc). The table has twice max_queries slots, so a probe for a missing key always
- * ends at an invalid slot.
+ * holds pgtrace_max_queries entries, a new fingerprint evicts least-used entries:
+ * a batch (palloc + sort) if allow_evict (normal path), else exactly one victim found
+ * by a linear scan (error path: no palloc). The table has twice max_queries slots, so
+ * a probe for a missing key always ends at an invalid slot.
  */
 static QueryStats *
 find_or_create_entry(uint64 fingerprint, const char *norm_text, int text_len,
@@ -262,14 +296,15 @@ find_or_create_entry(uint64 fingerprint, const char *norm_text, int text_len,
 
             if (pgtrace_query_hash->num_entries >= (uint64)pgtrace_max_queries)
             {
-                if (!allow_evict)
+                if (allow_evict)
+                    evict_entries_locked();
+                else if (!evict_one_locked())
                 {
                     pgtrace_query_hash->dropped++;
                     return NULL;
                 }
                 /* Deletions shift entries, so probe again from the home bucket; the
                  * fingerprint is absent, so the first invalid slot is free. */
-                evict_entries_locked();
                 for (i = 0; i < hash_table_size; i++)
                 {
                     idx = (bucket + i) % hash_table_size;

@@ -51,7 +51,7 @@ typedef struct PgTraceQueryHash
 {
     uint64 num_entries;
     uint64 collisions;
-    uint64 dropped;         /* inserts refused because the table was full */
+    uint64 dropped;         /* inserts refused: no victim to evict (should stay 0) */
     uint64 evicted;         /* entries evicted to make room for new queries */
     double baseline_sum;    /* sum of entries' sum_avg_contrib */
     uint64 baseline_count;  /* number of entries contributing to baseline_sum */
