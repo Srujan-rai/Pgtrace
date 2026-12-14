@@ -14,7 +14,10 @@ OBJS = \
     src/error_hook.o \
     src/audit.o
 
-DATA = pgtrace--0.3.sql pgtrace--0.2--0.3.sql
+DATA = pgtrace--0.3.sql pgtrace--0.4.sql pgtrace--0.3--0.4.sql
+
+REGRESS = $(patsubst test/sql/%.sql,%,$(wildcard test/sql/*.sql))
+REGRESS_OPTS = --inputdir=test --outputdir=test
 
 PG_CONFIG = pg_config
 PGXS := $(shell $(PG_CONFIG) --pgxs)

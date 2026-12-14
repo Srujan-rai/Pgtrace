@@ -1,0 +1,10 @@
+CREATE EXTENSION pgtrace;
+SELECT pgtrace_reset();
+SELECT extversion FROM pg_extension WHERE extname = 'pgtrace';
+SELECT count(*) >= 0 AS ok FROM pgtrace_query_stats;
+SELECT count(*) >= 0 AS ok FROM pgtrace_alien_queries;
+SELECT count(*) >= 0 AS ok FROM pgtrace_slow_queries;
+SELECT count(*) >= 0 AS ok FROM pgtrace_failing_queries;
+SELECT count(*) >= 0 AS ok FROM pgtrace_audit_events;
+SELECT count(*) = 1 AS ok FROM pgtrace_metrics;
+SELECT count(*) = 6 AS ok FROM pgtrace_latency_histogram;

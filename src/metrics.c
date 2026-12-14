@@ -243,6 +243,7 @@ PGDLLEXPORT Datum pgtrace_internal_query_stats(PG_FUNCTION_ARGS)
         double p95_ms = 0.0;
         double p99_ms = 0.0;
         uint32 sample_count = entry->sample_count;
+        MemoryContext oldcxt;
 
         values[0] = UInt64GetDatum(entry->fingerprint);
         values[1] = UInt64GetDatum(entry->calls);
@@ -267,7 +268,7 @@ PGDLLEXPORT Datum pgtrace_internal_query_stats(PG_FUNCTION_ARGS)
 
         values[12] = UInt64GetDatum(entry->total_rows_returned);
 
-        MemoryContext oldcxt = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
+        oldcxt = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
         values[13] = PointerGetDatum(cstring_to_text(entry->last_app_name));
         values[14] = PointerGetDatum(cstring_to_text(entry->last_user));
         values[15] = PointerGetDatum(cstring_to_text(entry->last_database));

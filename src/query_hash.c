@@ -100,13 +100,14 @@ void pgtrace_hash_record(uint64 fingerprint, double duration_ms, bool failed,
     QueryStats *entry;
     double baseline_latency;
     bool is_first_call;
+    LWLockPadded *lock;
 
     if (!pgtrace_query_hash)
         return;
 
     baseline_latency = pgtrace_hash_get_baseline_latency();
 
-    LWLockPadded *lock = GetNamedLWLockTranche("pgtrace_query_hash");
+    lock = GetNamedLWLockTranche("pgtrace_query_hash");
     LWLockAcquire(&lock->lock, LW_EXCLUSIVE);
 
     entry = find_or_create_entry(fingerprint);

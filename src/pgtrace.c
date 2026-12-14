@@ -5,6 +5,11 @@
 
 PG_MODULE_MAGIC;
 
+/* fmgr.h declares these only on some versions (no _PG_init on 15, no _PG_fini on 18);
+ * an identical redeclaration is harmless elsewhere. */
+extern PGDLLEXPORT void _PG_init(void);
+extern PGDLLEXPORT void _PG_fini(void);
+
 static shmem_request_hook_type prev_shmem_request_hook = NULL;
 static shmem_startup_hook_type prev_shmem_startup_hook = NULL;
 

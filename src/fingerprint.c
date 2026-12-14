@@ -6,16 +6,21 @@
 char *
 pgtrace_normalize_query(const char *query_text)
 {
-    if (!query_text)
-        return NULL;
-
-    size_t len = strlen(query_text);
-    char *normalized = palloc(len + 1);
-    const char *src = query_text;
-    char *dst = normalized;
+    size_t len;
+    char *normalized;
+    const char *src;
+    char *dst;
     bool in_string = false;
     bool in_number = false;
     bool prev_space = false;
+
+    if (!query_text)
+        return NULL;
+
+    len = strlen(query_text);
+    normalized = palloc(len + 1);
+    src = query_text;
+    dst = normalized;
 
     while (*src)
     {
@@ -83,16 +88,19 @@ pgtrace_compute_fingerprint(const char *query_text)
 {
     const uint64 FNV_PRIME = 0x100000001b3ULL;
     const uint64 FNV_OFFSET_BASIS = 0xcbf29ce484222325ULL;
+    char *normalized;
+    uint64 hash;
+    const unsigned char *p;
 
     if (!query_text)
         return 0;
 
-    char *normalized = pgtrace_normalize_query(query_text);
+    normalized = pgtrace_normalize_query(query_text);
     if (!normalized)
         return 0;
 
-    uint64 hash = FNV_OFFSET_BASIS;
-    const unsigned char *p = (const unsigned char *)normalized;
+    hash = FNV_OFFSET_BASIS;
+    p = (const unsigned char *)normalized;
 
     while (*p)
     {

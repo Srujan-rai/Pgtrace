@@ -26,3 +26,8 @@
 # Logs
 *.log
 other-assets.superpowers/
+
+# Test outputs
+/test/results/
+/regression.*
+/test/regression.*
