@@ -1,5 +1,7 @@
+SET client_min_messages = warning;
 DROP ROLE IF EXISTS regress_pgtrace_plain;
 DROP ROLE IF EXISTS regress_pgtrace_stats;
+RESET client_min_messages;
 SELECT pgtrace_reset();
 CREATE ROLE regress_pgtrace_plain;
 CREATE ROLE regress_pgtrace_stats;
