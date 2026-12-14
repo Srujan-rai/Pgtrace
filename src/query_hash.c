@@ -181,43 +181,6 @@ clipped_text_len(const char *text)
     return pg_mbcliplen(text, (int)strlen(text), pgtrace_max_query_text_len - 1);
 }
 
-bool
-pgtrace_hash_exists(uint64 fingerprint)
-{
-    LWLock *lock;
-    uint32 slot;
-    bool found;
-
-    if (!pgtrace_query_hash)
-        return false;
-
-    lock = hash_lock();
-    LWLockAcquire(lock, LW_SHARED);
-    found = (find_entry(fingerprint, &slot) != NULL);
-    LWLockRelease(lock);
-
-    return found;
-}
-
-/*
- * Creates an entry (calls = 0) holding norm_text unless one already exists.
- * Called from post-parse-analysis with the pg_stat_statements-style text.
- */
-void
-pgtrace_hash_create(uint64 fingerprint, const char *norm_text)
-{
-    int text_len = clipped_text_len(norm_text);
-    LWLock *lock;
-
-    if (!pgtrace_query_hash)
-        return;
-
-    lock = hash_lock();
-    LWLockAcquire(lock, LW_EXCLUSIVE);
-    (void) find_or_create_entry(fingerprint, norm_text, text_len);
-    LWLockRelease(lock);
-}
-
 void pgtrace_hash_record(uint64 fingerprint, const char *norm_text, double duration_ms,
                          const char *app_name, const char *user_name, const char *db_name,
                          const char *req_id, uint64 rows_scanned, uint64 rows_returned)

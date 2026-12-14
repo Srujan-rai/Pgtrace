@@ -7,6 +7,9 @@
 #include <commands/dbcommands.h>
 #include <nodes/parsenodes.h>
 #include <parser/analyze.h>
+#include <mb/pg_wchar.h>
+#include <utils/hsearch.h>
+#include <utils/memutils.h>
 #include "pgtrace.h"
 #include "normalize.h"
 
@@ -75,10 +78,81 @@ pgtrace_query_identity(QueryDesc *qd)
 }
 
 /*
+ * Backend-local cache of queryId -> normalized query text, filled at parse
+ * analysis. Parsing alone never touches shared memory (so statements that are
+ * only parsed or prepared cannot use up pgtrace.max_queries); ExecutorEnd takes
+ * the text from here when it creates a shared entry. Bounded: when full, the
+ * whole cache is thrown away and started again.
+ */
+#define PGTRACE_PARSE_CACHE_MAX 256
+
+typedef struct ParseTextEntry
+{
+    uint64 query_id;    /* hash key */
+    char *text;         /* allocated in parse_cache_cxt, already clipped */
+} ParseTextEntry;
+
+static MemoryContext parse_cache_cxt = NULL;
+static HTAB *parse_cache = NULL;
+
+static void
+parse_cache_create(void)
+{
+    HASHCTL ctl;
+
+    if (!parse_cache_cxt)
+        parse_cache_cxt = AllocSetContextCreate(TopMemoryContext,
+                                                "pgtrace parse text cache",
+                                                ALLOCSET_DEFAULT_SIZES);
+
+    memset(&ctl, 0, sizeof(ctl));
+    ctl.keysize = sizeof(uint64);
+    ctl.entrysize = sizeof(ParseTextEntry);
+    ctl.hcxt = parse_cache_cxt;
+    parse_cache = hash_create("pgtrace parse text cache", PGTRACE_PARSE_CACHE_MAX,
+                              &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+}
+
+static const char *
+parse_cache_lookup(uint64 query_id)
+{
+    ParseTextEntry *entry;
+
+    if (!parse_cache)
+        return NULL;
+    entry = (ParseTextEntry *) hash_search(parse_cache, &query_id, HASH_FIND, NULL);
+    return entry ? entry->text : NULL;
+}
+
+static void
+parse_cache_store(uint64 query_id, const char *text, int len)
+{
+    ParseTextEntry *entry;
+    bool found;
+    char *copy;
+
+    if (!parse_cache)
+        parse_cache_create();
+    else if (hash_get_num_entries(parse_cache) >= PGTRACE_PARSE_CACHE_MAX)
+    {
+        /* Resetting the context also frees the table (it lives in a child context). */
+        MemoryContextReset(parse_cache_cxt);
+        parse_cache = NULL;
+        parse_cache_create();
+    }
+
+    copy = MemoryContextAlloc(parse_cache_cxt, len + 1);
+    memcpy(copy, text, len);
+    copy[len] = '\0';
+
+    entry = (ParseTextEntry *) hash_search(parse_cache, &query_id, HASH_ENTER, &found);
+    entry->text = copy;
+}
+
+/*
  * Stored query text is produced here, as pg_stat_statements does: from the parser's
  * constant locations (JumbleState), so every literal (quoted, dollar-quoted, E'',
- * numeric in any syntax) becomes $n. The entry is created with calls = 0 and gets
- * its counters at ExecutorEnd.
+ * numeric in any syntax) becomes $n. Kept only in the backend-local cache.
  */
 static void
 pgtrace_post_parse_analyze(ParseState *pstate, Query *query, JumbleState *jstate)
@@ -97,10 +171,9 @@ pgtrace_post_parse_analyze(ParseState *pstate, Query *query, JumbleState *jstate
         query->commandType == CMD_UTILITY || !pstate->p_sourcetext)
         return;
 
-    if (pgtrace_hash_exists(query_id))
+    if (parse_cache_lookup(query_id))
         return;
 
-    /* Build the text outside any lock. */
     loc = query->stmt_location;
     len = query->stmt_len;
     src = CleanQuerytext(pstate->p_sourcetext, &loc, &len);
@@ -109,7 +182,8 @@ pgtrace_post_parse_analyze(ParseState *pstate, Query *query, JumbleState *jstate
     else
         text = pnstrdup(src, len);
 
-    pgtrace_hash_create(query_id, text);
+    len = pg_mbcliplen(text, len, pgtrace_max_query_text_len - 1);
+    parse_cache_store(query_id, text, len);
     pfree(text);
 }
 
@@ -196,11 +270,19 @@ pgtrace_ExecutorEnd(QueryDesc *queryDesc)
             }
         }
 
-        /* Text comes from post-parse analysis; an entry created here (no parse-time
-         * entry, or queryId == 0) gets empty text, never the raw statement. */
-        pgtrace_hash_record(fp, NULL, (double)ms,
-                            app_name, user_name, db_name, req_id,
-                            rows_scanned, rows_returned);
+        /* Text from the parse cache, copied before the hash lock is taken; used only
+         * if this creates the shared entry. Absent (evicted, or queryId == 0): empty
+         * text, never the raw statement. */
+        {
+            const char *cached = parse_cache_lookup(fp);
+            char *text = cached ? pstrdup(cached) : NULL;
+
+            pgtrace_hash_record(fp, text, (double)ms,
+                                app_name, user_name, db_name, req_id,
+                                rows_scanned, rows_returned);
+            if (text)
+                pfree(text);
+        }
 
         if (ms > pgtrace_slow_query_ms)
         {

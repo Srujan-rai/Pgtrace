@@ -227,8 +227,7 @@ PGDLLEXPORT Datum pgtrace_internal_query_stats(PG_FUNCTION_ARGS)
             for (i = 0, j = 0; i < table_size && j < capacity; i++)
             {
                 QueryStats *entry = pgtrace_hash_entry((uint32)i);
-                /* calls = 0: created at parse analysis, not executed yet */
-                if (entry->valid && entry->calls > 0)
+                if (entry->valid)
                 {
                     memcpy(&snapshot->entries[j], entry, sizeof(QueryStats));
                     strlcpy(snapshot->texts + j * text_len,

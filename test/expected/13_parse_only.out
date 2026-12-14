@@ -1,0 +1,72 @@
+SELECT pgtrace_reset();
+ pgtrace_reset 
+---------------
+ 
+(1 row)
+
+-- Parsing without executing must not use shared table slots (max_queries = 200 here).
+-- Each statement has a different number of terms, so each has its own queryId
+-- (the alias comes first so it survives text truncation).
+\set ECHO none
+SELECT pgtrace_query_count() < 10 AS no_parse_entries;
+ no_parse_entries 
+------------------
+ t
+(1 row)
+
+SELECT count(*) AS pp_rows FROM pgtrace_query_stats WHERE query ~ 'probe_pp';
+ pp_rows 
+---------
+       0
+(1 row)
+
+-- Executing one of them records exactly one entry, with its normalized text
+-- (pp299 is still in the 256-entry backend parse cache).
+EXECUTE pp299;
+ probe_pp299 | ?column? 
+-------------+----------
+           0 |      299
+(1 row)
+
+SELECT calls, query ~ '^PREPARE pp299 AS SELECT \$1 AS probe_pp299, \$2 \+ \$3 \+ ' AS normalized
+FROM pgtrace_query_stats WHERE query ~ 'probe_pp299,';
+ calls | normalized 
+-------+------------
+     1 | t
+(1 row)
+
+-- pp7's text was evicted from the bounded cache: still recorded, text empty.
+EXECUTE pp7;
+ probe_pp7 | ?column? 
+-----------+----------
+         0 |        7
+(1 row)
+
+SELECT calls FROM pgtrace_query_stats WHERE query = '';
+ calls 
+-------
+     1
+(1 row)
+
+DEALLOCATE ALL;
+-- A plan prepared before pgtrace_reset() still gets its text when executed after it.
+PREPARE before_reset AS SELECT 1::int2 + 2::int2 AS probe_br;
+SELECT pgtrace_reset();
+ pgtrace_reset 
+---------------
+ 
+(1 row)
+
+EXECUTE before_reset;
+ probe_br 
+----------
+        3
+(1 row)
+
+SELECT calls, query FROM pgtrace_query_stats WHERE query ~ 'probe_br';
+ calls |                             query                              
+-------+----------------------------------------------------------------
+     1 | PREPARE before_reset AS SELECT $1::int2 + $2::int2 AS probe_br
+(1 row)
+
+DEALLOCATE before_reset;
