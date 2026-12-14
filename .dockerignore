@@ -3,3 +3,5 @@
 *.so
 .git
 test/results
+.superpowers/
+docs/superpowers/

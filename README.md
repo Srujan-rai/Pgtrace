@@ -84,7 +84,7 @@ All PgTrace functions and views are revoked from `PUBLIC`. Superusers can read e
 GRANT pg_read_all_stats TO monitoring_role;
 ```
 
-`pgtrace_reset()` is superuser only.
+`pgtrace_reset()` is superuser only. Without `pg_read_all_stats`, a role needs `SELECT` on the views plus `EXECUTE` on the `pgtrace_internal_*` functions they call (function privileges are checked against the caller).
 
 ### Upgrading
 
@@ -99,7 +99,7 @@ GRANT pg_read_all_stats TO monitoring_role;
 | Column | Type | Meaning |
 |---|---|---|
 | `fingerprint` | bigint | Postgres `queryId` (joins `pg_stat_statements.queryid`) |
-| `calls` | bigint | Completed executions |
+| `calls` | bigint | Completed executions (`EXPLAIN ANALYZE` counts; plain `EXPLAIN` does not) |
 | `errors` | bigint | Executions that failed (see Errors) |
 | `total_time_ms`, `avg_time_ms`, `max_time_ms` | double precision | Execution time, sub-millisecond resolution |
 | `first_seen`, `last_seen` | timestamptz | |
@@ -112,19 +112,19 @@ GRANT pg_read_all_stats TO monitoring_role;
 | `p95_ms`, `p99_ms` | double precision | From a ring of the latest 100 samples |
 | `query` | text | Normalized text (see below) |
 
-`pgtrace_alien_queries` shows the rows with `is_new` or `is_anomalous`, with `query` as the last column. `pgtrace_slow_queries` (`fingerprint, duration_ms, query_time, application_name, db_user, rows_processed, query`) is a ring buffer of the latest 1000 executions slower than `pgtrace.slow_query_ms`. `pgtrace_failing_queries` (`fingerprint, error_code, error_count, last_error_at, query`) has one row per (query, SQLSTATE). `pgtrace_audit_events` (`fingerprint, operation, db_user, database, rows_affected, duration_ms, event_timestamp`) is a bounded in-memory buffer of 5000 events.
+`pgtrace_alien_queries` shows the rows with `is_new` or `is_anomalous`, with `query` as the last column. `pgtrace_slow_queries` (`fingerprint, duration_ms, query_time, application_name, db_user, rows_processed, query`) is a ring buffer of the latest 1000 executions slower than `pgtrace.slow_query_ms`. `pgtrace_failing_queries` (`fingerprint, error_code, error_count, last_error_at, query`) has one row per (query, SQLSTATE), at most 1000. `pgtrace_audit_events` (`fingerprint, operation, db_user, database, rows_affected, duration_ms, event_timestamp`) is a bounded in-memory buffer of 5000 events.
 
-`pgtrace_metrics`: `queries_total`, `queries_failed`, `slow_queries`, `dropped_queries` (new queries not tracked because the table is full). `pgtrace_latency_histogram`: `bucket` (`0-5ms`, `5-10ms`, `10-50ms`, `50-100ms`, `100-500ms`, `>500ms`) and `queries`.
+`pgtrace_metrics`: `queries_total`, `queries_failed`, `slow_queries`, `dropped_queries` (executions, and errors, of statements not tracked because the table is full; one untracked statement run 10 times counts 10). `pgtrace_latency_histogram`: `bucket` (`0-5ms`, `5-10ms`, `10-50ms`, `50-100ms`, `100-500ms`, `>500ms`) and `queries`.
 
 Functions: `pgtrace_query_count()` (tracked queries), `pgtrace_reset()` (clears all stats, buffers and counters; superuser only).
 
 ### Query text
 
-Stored in `pg_stat_statements` style: constants become `$1..$n`, original case kept. It is built from the parser's constant locations, so literal values are never stored. The text comes from a per-backend cache filled at parse time; prepared statements store the `PREPARE p(...) AS ...` text, as `pg_stat_statements` does.
+Stored in `pg_stat_statements` style: constants become `$1..$n`, original case kept. It is built from the parser's constant locations, so literal values are never stored. The text comes from a per-backend cache filled at parse time; prepared statements store the `PREPARE p(...) AS ...` text, as `pg_stat_statements` does. The text of an `EXPLAIN` is never stored: a query first seen through `EXPLAIN ANALYZE` has empty text until it runs on its own. `last_request_id`, `last_app_name`, `last_user` and `last_database` are cut to 63 bytes on a character boundary.
 
 ### Errors
 
-Errors and cancels (SQLSTATE 57014) raised while the executor runs are counted, including errors caught by PL/pgSQL `EXCEPTION` blocks (the client never sees these), independent of `log_min_messages`. A statement that fails on its first execution gets an entry with `calls = 0, errors = 1`. Errors at parse or plan time, and in `ExecutorStart`/`ExecutorEnd`, are not attributed.
+Errors and cancels (SQLSTATE 57014) raised while the executor runs are counted, including errors caught by PL/pgSQL `EXCEPTION` blocks (the client never sees these), independent of `log_min_messages`. A statement that fails on its first execution gets an entry with `calls = 0, errors = 1`. Errors at parse or plan time, and in `ExecutorStart`/`ExecutorEnd`, are not attributed. An error is attributed to the innermost statement executing when it is raised: when a statement inside a function fails, the client-visible outer statement (the function call) keeps `errors = 0` for that error.
 
 ### GUCs
 
@@ -140,7 +140,7 @@ Shared memory for query text is `2 x max_queries x max_query_text_len` bytes: ab
 
 ## Overhead
 
-There is no overhead measurable above noise on our test machine. On an 8-core, 14 GB shared machine (5 interleaved runs after warm-up, `pgbench -S -c 8 -j 4 -T 60`, scale 20), the median was 52,909 TPS without and 51,405 TPS with PgTrace: a median difference of 2.8%, under our 5% budget. Run-to-run spread was about 14%, so do not read 2.8% as a precise figure. Reproduce:
+On an 8-core, 14 GB shared machine (5 interleaved runs after warm-up, `pgbench -S -c 8 -j 4 -T 60`, scale 20), the median was 52,909 TPS without and 51,405 TPS with PgTrace: a median difference of 2.8%, under our 5% budget. Run-to-run spread was about 14%, so do not read 2.8% as a precise figure. Reproduce:
 
 ```bash
 RUNS=5 bench/overhead.sh   # requires docker; RUNS=5 matches the measurement above (script default is 3)
@@ -153,7 +153,8 @@ A `pg_regress` suite plus a concurrent `pgbench` check run on PostgreSQL 15, 16,
 ## Limitations
 
 - Statistics are lost on restart. Persistence is planned (see [ROADMAP](docs/ROADMAP.md)).
-- No eviction: when the table is full new queries are counted in `dropped_queries`, not tracked.
+- No eviction: when the table is full, new queries are not tracked; each of their executions is counted in `dropped_queries`.
+- `pgtrace_failing_queries` holds at most 1000 (query, SQLSTATE) pairs; new pairs beyond that are not recorded (counts for pairs already held keep going up).
 - Errors outside execution (parse, plan) are not attributed to a query.
 - `query` is empty when `compute_query_id = off`, or when the text was evicted from the per-backend cache (256 statements) for plans run without re-parsing.
 - The anomaly flag compares against a single global baseline; per-query baselines are planned.

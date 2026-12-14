@@ -152,9 +152,9 @@ CREATE VIEW pgtrace_audit_events AS SELECT * FROM pgtrace_internal_audit_events(
 ORDER BY event_timestamp DESC;
 
 /* Access control: no PUBLIC access. Monitoring roles (pg_read_all_stats) may read the
- * views and call the readers; pgtrace_reset() stays superuser-only (no grant). The
- * views run their functions as the view owner, so the SELECT grants alone suffice for
- * view users; the EXECUTE grants are for direct callers. */
+ * views and call the readers; pgtrace_reset() stays superuser-only (no grant). Reading
+ * a view needs both grants: SELECT on the view, and EXECUTE on the function it calls
+ * (function privileges are checked against the caller, not the view owner). */
 REVOKE ALL ON FUNCTION
   pgtrace_internal_metrics(), pgtrace_internal_latency(),
   pgtrace_internal_query_stats(), pgtrace_internal_slow_queries(),
