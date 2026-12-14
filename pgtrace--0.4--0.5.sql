@@ -1,6 +1,7 @@
 \echo Use "ALTER EXTENSION pgtrace UPDATE" to load this file. \quit
 
-/* 0.5: pgtrace_metrics gains evicted_queries and known_queries; new superuser-only
+/* 0.5: pgtrace_metrics gains evicted_queries, known_queries and
+ * known_dropped; new superuser-only
  * pgtrace_reset_known(). The view depends on the function, so drop the view first,
  * then recreate both exactly as in pgtrace--0.5.sql, including privileges. */
 

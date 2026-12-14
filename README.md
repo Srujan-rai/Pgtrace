@@ -117,7 +117,7 @@ GRANT pg_read_all_stats TO monitoring_role;
 
 `pgtrace_alien_queries` shows the rows with `is_new` or `is_anomalous`, with `query` as the last column. `pgtrace_slow_queries` (`fingerprint, duration_ms, query_time, application_name, db_user, rows_processed, query`) is a ring buffer of the latest 1000 executions slower than `pgtrace.slow_query_ms`. `pgtrace_failing_queries` (`fingerprint, error_code, error_count, last_error_at, query`) has one row per (query, SQLSTATE), at most 1000. `pgtrace_audit_events` (`fingerprint, operation, db_user, database, rows_affected, duration_ms, event_timestamp`) is a bounded in-memory buffer of 5000 events.
 
-`pgtrace_metrics`: `queries_total`, `queries_failed`, `slow_queries`, `dropped_queries` (statements first seen while failing with the table full, which cannot be given an entry; see Eviction), `evicted_queries` (entries evicted to make room), `known_queries` (size of the known-query set), `known_dropped` (queries that could not be added to the known set because it was full; see Known queries). `pgtrace_latency_histogram`: `bucket` (`0-5ms`, `5-10ms`, `10-50ms`, `50-100ms`, `100-500ms`, `>500ms`) and `queries`.
+`pgtrace_metrics`: `queries_total`, `queries_failed`, `slow_queries`, `dropped_queries` (executions that could not be given an entry; stays 0 now that a full table evicts, see Eviction), `evicted_queries` (entries evicted to make room), `known_queries` (size of the known-query set), `known_dropped` (executions of queries that could not be added to the known set because it was full, counted per execution, not per query; see Known queries). `pgtrace_latency_histogram`: `bucket` (`0-5ms`, `5-10ms`, `10-50ms`, `50-100ms`, `100-500ms`, `>500ms`) and `queries`.
 
 Functions: `pgtrace_query_count()` (tracked queries), `pgtrace_reset()` (clears all stats, buffers and counters but keeps the known-query set; superuser only), `pgtrace_reset_known()` (clears the known-query set, so every query shows as new again on its next execution; superuser only).
 
@@ -127,15 +127,15 @@ Stored in `pg_stat_statements` style: constants become `$1..$n`, original case k
 
 ### Known queries
 
-`is_new` means "this query has never executed before on this server". A separate set of known query ids (up to `pgtrace.max_known_queries`, default 50000) remembers every query seen, so the flag survives `pgtrace_reset()`, eviction of the entry from the stats table, and restarts. `pgtrace_reset_known()` clears the set. If `known_dropped` in `pgtrace_metrics` is above 0, the set filled up: queries that could not be remembered keep showing as new. Raise `pgtrace.max_known_queries` (restart) or clear the set with `pgtrace_reset_known()`.
+`is_new` means "this query has never executed before on this server". A separate set of known query ids (up to `pgtrace.max_known_queries`, default 50000) remembers every query seen, so the flag survives `pgtrace_reset()`, eviction of the entry from the stats table, and restarts. `pgtrace_reset_known()` clears the set. If `known_dropped` in `pgtrace_metrics` is above 0, the set filled up: queries that could not be remembered keep showing as new. Raise `pgtrace.max_known_queries` (restart) or clear the set with `pgtrace_reset_known()`. Lowering `pgtrace.max_known_queries` skips the known ids that no longer fit when the saved set is loaded (logged), and those queries may report new again.
 
 ### Eviction
 
-When the table is full (`pgtrace.max_queries`) and a new query arrives, the least-used entries are evicted, about 5% of the table: lowest `calls` first, ties broken by oldest. `evicted_queries` counts them. An evicted query that runs again starts over with fresh stats (but is not new again, see Known queries). `dropped_queries` now only counts queries first seen while failing with the table full.
+When the table is full (`pgtrace.max_queries`) and a new query arrives, the least-used entries are evicted, about 5% of the table: lowest `calls` first, ties broken by oldest. `evicted_queries` counts them. An evicted query that runs again starts over with fresh stats (but is not new again, see Known queries). A query whose first execution fails with the table full evicts one entry the same way (lowest `calls`, ties oldest), so it still gets a row with `is_new`. `dropped_queries` stays 0.
 
 ### Persistence
 
-With `pgtrace.save = on` (default), the stats table and the known-query set are written to `pg_stat/pgtrace.stat` (mode 0600) at clean shutdown and every `pgtrace.save_interval` seconds (default 300, 0 = only at shutdown) by the "pgtrace saver" background worker, and loaded at server start and after crash recovery. The file holds normalized query text, user, application and database names and the last request id; never literal values. With `pgtrace.save = off` the file is neither written nor read.
+With `pgtrace.save = on` (default), the stats table and the known-query set are written to `pg_stat/pgtrace.stat` (created with the server's umask: mode 0600, or 0640 on a cluster with group access, like other data-directory files) at shutdown and every `pgtrace.save_interval` seconds (default 300, 0 = only at shutdown) by the "pgtrace saver" background worker, and loaded at server start and after crash recovery. The file holds normalized query text, user, application and database names and the last request id; never literal values. With `pgtrace.save = off` the file is neither written nor read (an existing file is left in place and loaded again once `save` is back on).
 
 - A damaged or incompatible file is ignored and a LOG line is written.
 - If `pgtrace.max_queries` was lowered, the most-called entries are kept.
@@ -178,6 +178,8 @@ A `pg_regress` suite plus a concurrent `pgbench` check run on PostgreSQL 15, 16,
 ## Limitations
 
 - Statistics survive clean restarts and crash recovery only as of the last save (up to `pgtrace.save_interval` seconds old after a crash). Slow-query, audit and error buffers are not persisted.
+- The same applies to the known-query set: after a crash, queries first seen since the last save are reported as new again.
+- A `pgtrace_reset()` or `pgtrace_reset_known()` done after the last save is undone by a crash, because the earlier file is loaded.
 - When the known-query set is full (`known_dropped > 0`), unremembered queries keep showing as new.
 - `pgtrace_failing_queries` holds at most 1000 (query, SQLSTATE) pairs; new pairs beyond that are not recorded (counts for pairs already held keep going up).
 - Errors outside execution (parse, plan) are not attributed to a query.
