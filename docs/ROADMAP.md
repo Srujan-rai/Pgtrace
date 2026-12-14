@@ -1,12 +1,12 @@
 # PgTrace Roadmap
 
-Goal: from a solid observability extension (v0.4) to the Postgres extension that tells you **which queries don't belong** — useful for adoption, a conference talk, and credibility. Each release goes through design → plan → build → review, keeps the PG 15–18 CI matrix green, stays under 5% pgbench overhead, and never stores literal values from SQL.
+Goal: from a solid observability extension (v0.5) to the Postgres extension that tells you **which queries don't belong** — useful for adoption, a conference talk, and credibility. Each release goes through design → plan → build → review, keeps the PG 15–18 CI matrix green, stays under 5% pgbench overhead, and never stores literal values from SQL.
 
-## v0.4 — Solid foundation (in progress)
+## v0.4 — Solid foundation (done)
 
 Correct metrics, readable query text (pg_stat_statements-compatible queryid), tests/CI on PG 15–18, access control, Docker quickstart, honest README.
 
-## v0.5 — Survive restarts
+## v0.5 — Survive restarts (done)
 
 - Persist the query table to disk on shutdown and periodically; reload on startup (pg_stat_statements-style dump file).
 - Evict least-used entries when full instead of dropping new queries.

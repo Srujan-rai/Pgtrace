@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.5.0] - 2026-12-15
+
+### Added
+
+- Persistence: query stats and the known-query set are saved to `pg_stat/pgtrace.stat` at clean shutdown and periodically by the "pgtrace saver" background worker, and loaded at startup and after crash recovery. Literal values are never written.
+- GUCs `pgtrace.save` (default on), `pgtrace.save_interval` (default 300 s, 0 = shutdown only) and `pgtrace.max_known_queries` (default 50000).
+- Known-query set: `is_new` now means never executed before on this server and survives `pgtrace_reset()`, eviction and restarts. New superuser-only `pgtrace_reset_known()`.
+- `pgtrace_metrics` columns `evicted_queries`, `known_queries`, `known_dropped`.
+- Upgrade script `pgtrace--0.4--0.5.sql`.
+
+### Changed
+
+- When the table is full, the least-used entries (about 5%, lowest calls, ties oldest) are evicted instead of dropping new queries. `dropped_queries` now counts only queries first seen while failing with a full table.
+- `pgtrace_reset()` no longer clears the known-query set.
+- Uses one background worker slot (`max_worker_processes`).
+
 ## [0.4.0] - 2026-12-14
 
 ### Fixed

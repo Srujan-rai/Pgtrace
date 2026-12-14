@@ -49,7 +49,7 @@ Sources: pg_stat_statements from the PostgreSQL documentation page; pgaudit from
 
 ¹ Not confirmed from the pg_stat_monitor docs at the time of writing.
 
-Statistics persistence: pg_stat_statements keeps its stats across clean restarts (`pg_stat_statements.save`); PgTrace does not yet. pg_stat_monitor has features PgTrace lacks (it exposes error messages, for example). Use pgaudit when you need an audit log.
+Statistics persistence: both pg_stat_statements (`pg_stat_statements.save`) and PgTrace (`pgtrace.save`) keep stats across clean restarts. pg_stat_monitor has features PgTrace lacks (it exposes error messages, for example). Use pgaudit when you need an audit log.
 
 ## Install from source
 
@@ -72,7 +72,9 @@ Then, in each database:
 CREATE EXTENSION pgtrace;
 ```
 
-`pgtrace.max_queries` and `pgtrace.max_query_text_len` can only be set at server start.
+`pgtrace.max_queries`, `pgtrace.max_query_text_len` and `pgtrace.max_known_queries` can only be set at server start.
+
+PgTrace registers one background worker ("pgtrace saver"), so `max_worker_processes` must have a free slot.
 
 `compute_query_id` must be `auto` (default; PgTrace turns it on) or `on` for query text and `pg_stat_statements` joins. With `compute_query_id = off`, queryId is 0: PgTrace falls back to a hash of the statement text and the stored `query` is empty.
 
@@ -88,6 +90,7 @@ GRANT pg_read_all_stats TO monitoring_role;
 
 ### Upgrading
 
+- 0.4 to 0.5: install the new library, restart the server (needed anyway for the new library), then run `ALTER EXTENSION pgtrace UPDATE TO '0.5';`. The update recreates `pgtrace_metrics` (new columns) and adds `pgtrace_reset_known()`.
 - 0.3 to 0.4: install the new library, restart the server, then run `ALTER EXTENSION pgtrace UPDATE;` promptly. Between installing the new library and running the update, the old 0.3 views fail with a row-type mismatch error.
 - 0.2 installs: no upgrade script exists. `DROP EXTENSION pgtrace; CREATE EXTENSION pgtrace;`.
 - **Breaking:** `fingerprint` values changed in 0.4 (now the Postgres `queryId`); anything storing old fingerprints will not match.
@@ -103,7 +106,7 @@ GRANT pg_read_all_stats TO monitoring_role;
 | `errors` | bigint | Executions that failed (see Errors) |
 | `total_time_ms`, `avg_time_ms`, `max_time_ms` | double precision | Execution time, sub-millisecond resolution |
 | `first_seen`, `last_seen` | timestamptz | |
-| `is_new` | boolean | Set on the first execution |
+| `is_new` | boolean | True while the query has never executed before on this server. Survives `pgtrace_reset()`, eviction and restarts (see Known queries) |
 | `is_anomalous` | boolean | Last execution slower than 3x the global average of per-query averages, or scan ratio above 100 |
 | `empty_app_count` | bigint | Executions with empty `application_name` |
 | `scan_ratio` | double precision | Rows examined by scan nodes (including rows filtered out) / rows returned; parallel-aware |
@@ -114,13 +117,32 @@ GRANT pg_read_all_stats TO monitoring_role;
 
 `pgtrace_alien_queries` shows the rows with `is_new` or `is_anomalous`, with `query` as the last column. `pgtrace_slow_queries` (`fingerprint, duration_ms, query_time, application_name, db_user, rows_processed, query`) is a ring buffer of the latest 1000 executions slower than `pgtrace.slow_query_ms`. `pgtrace_failing_queries` (`fingerprint, error_code, error_count, last_error_at, query`) has one row per (query, SQLSTATE), at most 1000. `pgtrace_audit_events` (`fingerprint, operation, db_user, database, rows_affected, duration_ms, event_timestamp`) is a bounded in-memory buffer of 5000 events.
 
-`pgtrace_metrics`: `queries_total`, `queries_failed`, `slow_queries`, `dropped_queries` (executions, and errors, of statements not tracked because the table is full; one untracked statement run 10 times counts 10). `pgtrace_latency_histogram`: `bucket` (`0-5ms`, `5-10ms`, `10-50ms`, `50-100ms`, `100-500ms`, `>500ms`) and `queries`.
+`pgtrace_metrics`: `queries_total`, `queries_failed`, `slow_queries`, `dropped_queries` (statements first seen while failing with the table full, which cannot be given an entry; see Eviction), `evicted_queries` (entries evicted to make room), `known_queries` (size of the known-query set), `known_dropped` (queries that could not be added to the known set because it was full; see Known queries). `pgtrace_latency_histogram`: `bucket` (`0-5ms`, `5-10ms`, `10-50ms`, `50-100ms`, `100-500ms`, `>500ms`) and `queries`.
 
-Functions: `pgtrace_query_count()` (tracked queries), `pgtrace_reset()` (clears all stats, buffers and counters; superuser only).
+Functions: `pgtrace_query_count()` (tracked queries), `pgtrace_reset()` (clears all stats, buffers and counters but keeps the known-query set; superuser only), `pgtrace_reset_known()` (clears the known-query set, so every query shows as new again on its next execution; superuser only).
 
 ### Query text
 
 Stored in `pg_stat_statements` style: constants become `$1..$n`, original case kept. It is built from the parser's constant locations, so literal values are never stored. The text comes from a per-backend cache filled at parse time; prepared statements store the `PREPARE p(...) AS ...` text, as `pg_stat_statements` does. The text of an `EXPLAIN` is never stored: a query first seen through `EXPLAIN ANALYZE` has empty text until it runs on its own. `last_request_id`, `last_app_name`, `last_user` and `last_database` are cut to 63 bytes on a character boundary.
+
+### Known queries
+
+`is_new` means "this query has never executed before on this server". A separate set of known query ids (up to `pgtrace.max_known_queries`, default 50000) remembers every query seen, so the flag survives `pgtrace_reset()`, eviction of the entry from the stats table, and restarts. `pgtrace_reset_known()` clears the set. If `known_dropped` in `pgtrace_metrics` is above 0, the set filled up: queries that could not be remembered keep showing as new. Raise `pgtrace.max_known_queries` (restart) or clear the set with `pgtrace_reset_known()`.
+
+### Eviction
+
+When the table is full (`pgtrace.max_queries`) and a new query arrives, the least-used entries are evicted, about 5% of the table: lowest `calls` first, ties broken by oldest. `evicted_queries` counts them. An evicted query that runs again starts over with fresh stats (but is not new again, see Known queries). `dropped_queries` now only counts queries first seen while failing with the table full.
+
+### Persistence
+
+With `pgtrace.save = on` (default), the stats table and the known-query set are written to `pg_stat/pgtrace.stat` (mode 0600) at clean shutdown and every `pgtrace.save_interval` seconds (default 300, 0 = only at shutdown) by the "pgtrace saver" background worker, and loaded at server start and after crash recovery. The file holds normalized query text, user, application and database names and the last request id; never literal values. With `pgtrace.save = off` the file is neither written nor read.
+
+- A damaged or incompatible file is ignored and a LOG line is written.
+- If `pgtrace.max_queries` was lowered, the most-called entries are kept.
+- Stored texts longer than a lowered `pgtrace.max_query_text_len` come back empty and fill in again when the query next runs.
+- The slow-query, audit and error buffers are not persisted.
+- Terminating the saver with `pg_terminate_backend` stops periodic saves until the next restart.
+- The saver uses one background worker slot (`max_worker_processes`).
 
 ### Errors
 
@@ -135,6 +157,9 @@ Errors and cancels (SQLSTATE 57014) raised while the executor runs are counted, 
 | `pgtrace.request_id` | none | user | | Correlation id stored with each query |
 | `pgtrace.max_queries` | `5000` | postmaster | 100-100000 | Distinct queries tracked |
 | `pgtrace.max_query_text_len` | `1024` | postmaster | 64-8192 | Bytes of stored text per query, including terminator |
+| `pgtrace.max_known_queries` | `50000` | postmaster | 1000-1000000 | Query ids remembered for `is_new` |
+| `pgtrace.save` | `on` | sighup | | Save and load stats and known queries across restarts |
+| `pgtrace.save_interval` | `300` | sighup | 0-86400 | Seconds between background saves (0 = only at shutdown) |
 
 Shared memory for query text is `2 x max_queries x max_query_text_len` bytes: about 10 MB at defaults, about 1.6 GB at both maximums. Size these accordingly.
 
@@ -152,8 +177,8 @@ A `pg_regress` suite plus a concurrent `pgbench` check run on PostgreSQL 15, 16,
 
 ## Limitations
 
-- Statistics are lost on restart. Persistence is planned (see [ROADMAP](docs/ROADMAP.md)).
-- No eviction: when the table is full, new queries are not tracked; each of their executions is counted in `dropped_queries`.
+- Statistics survive clean restarts and crash recovery only as of the last save (up to `pgtrace.save_interval` seconds old after a crash). Slow-query, audit and error buffers are not persisted.
+- When the known-query set is full (`known_dropped > 0`), unremembered queries keep showing as new.
 - `pgtrace_failing_queries` holds at most 1000 (query, SQLSTATE) pairs; new pairs beyond that are not recorded (counts for pairs already held keep going up).
 - Errors outside execution (parse, plan) are not attributed to a query.
 - `query` is empty when `compute_query_id = off`, or when the text was evicted from the per-backend cache (256 statements) for plans run without re-parsing.
