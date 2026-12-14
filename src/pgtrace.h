@@ -35,6 +35,7 @@ extern int pgtrace_max_queries;
 extern int pgtrace_max_query_text_len;
 extern int pgtrace_max_known_queries;
 extern bool pgtrace_save;
+extern int pgtrace_save_interval;
 
 void pgtrace_init_guc(void);
 void pgtrace_shmem_request(void);

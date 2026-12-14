@@ -52,6 +52,8 @@ void _PG_init(void)
     prev_shmem_startup_hook = shmem_startup_hook;
     shmem_startup_hook = pgtrace_shmem_startup_hook;
     pgtrace_init_hooks();
+
+    pgtrace_saver_register();
 }
 
 void _PG_fini(void)

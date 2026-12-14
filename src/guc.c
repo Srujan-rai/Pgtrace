@@ -9,6 +9,7 @@ int pgtrace_max_queries = 5000;
 int pgtrace_max_query_text_len = 1024;
 int pgtrace_max_known_queries = 50000;
 bool pgtrace_save = true;
+int pgtrace_save_interval = 300;
 
 void pgtrace_init_guc(void)
 {
@@ -88,6 +89,18 @@ void pgtrace_init_guc(void)
         true,
         PGC_SIGHUP,
         0,
+        NULL, NULL, NULL);
+
+    DefineCustomIntVariable(
+        "pgtrace.save_interval",
+        "Seconds between background saves of query stats and known queries (0 = only at shutdown)",
+        NULL,
+        &pgtrace_save_interval,
+        300,
+        0,
+        86400,
+        PGC_SIGHUP,
+        GUC_UNIT_S,
         NULL, NULL, NULL);
 
     MarkGUCPrefixReserved("pgtrace");

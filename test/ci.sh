@@ -119,3 +119,53 @@ if ! tail -n +"$((LOGLINES + 1))" "$LOG" | grep 'pgtrace' | grep -q 'skipped'; t
     tail -n 50 "$LOG" >&2
     exit 1
 fi
+
+# Periodic save: the "pgtrace saver" worker writes the dump file every
+# pgtrace.save_interval seconds, so a crash (no shutdown save) keeps recent stats.
+# pgtrace.max_queries = 100 is still set from the block above.
+N=$(psql -U postgres -Atc "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'pgtrace saver'")
+if [ "$N" != "1" ]; then
+    echo "ci.sh: no 'pgtrace saver' in pg_stat_activity ($N rows)" >&2
+    exit 1
+fi
+psql -U postgres -qc 'ALTER SYSTEM SET pgtrace.save_interval = 1' -c 'SELECT pg_reload_conf()' >/dev/null
+for i in 1 2 3; do psql -U postgres -qc 'SELECT 888 AS crash_marker' >/dev/null; done
+sleep 3
+# Crash: kill -9 a backend. The postmaster then reinitialises shared memory without
+# running its shutdown save, and loads whatever the worker last wrote.
+psql -U postgres -qc 'SELECT pg_sleep(120) AS crash_victim' >/dev/null 2>&1 &
+VICTIM=""
+for i in $(seq 1 50); do
+    VICTIM=$(psql -U postgres -Atc "SELECT pid FROM pg_stat_activity WHERE query LIKE '%AS crash_victim%' AND pid <> pg_backend_pid()")
+    [ -n "$VICTIM" ] && break
+    sleep 0.2
+done
+if [ -z "$VICTIM" ]; then
+    echo "ci.sh: could not find the backend to kill" >&2
+    exit 1
+fi
+LOGLINES=$(wc -l < "$LOG")
+kill -9 "$VICTIM"
+wait || true
+UP=""
+for i in $(seq 1 60); do
+    if psql -U postgres -Atc 'SELECT 1' >/dev/null 2>&1; then UP=1; break; fi
+    sleep 0.5
+done
+if [ -z "$UP" ]; then
+    echo "ci.sh: server did not come back after crash" >&2
+    tail -n 50 "$LOG" >&2
+    exit 1
+fi
+if ! tail -n +"$((LOGLINES + 1))" "$LOG" | grep -q 'all server processes terminated; reinitializing'; then
+    echo "ci.sh: killing a backend did not trigger crash reinitialisation" >&2
+    tail -n 50 "$LOG" >&2
+    exit 1
+fi
+N=$(psql -U postgres -Atc "SELECT count(*) FROM pgtrace_query_stats WHERE query LIKE '%AS crash_marker%'")
+if [ "$N" != "1" ]; then
+    echo "ci.sh: crash marker not in pgtrace_query_stats after crash ($N rows)" >&2
+    tail -n 50 "$LOG" >&2
+    exit 1
+fi
+psql -U postgres -qc 'ALTER SYSTEM RESET pgtrace.save_interval' -c 'SELECT pg_reload_conf()' >/dev/null

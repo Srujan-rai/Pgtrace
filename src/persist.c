@@ -1,9 +1,17 @@
 #include <postgres.h>
 #include <unistd.h>
 #include <miscadmin.h>
+#include <pgstat.h>
 #include <port/pg_crc32c.h>
+#include <postmaster/bgworker.h>
+#include <postmaster/interrupt.h>
+#include <storage/latch.h>
 #include <storage/fd.h>
 #include <storage/ipc.h>
+#include <utils/guc.h>
+#if PG_VERSION_NUM >= 170000
+#include <utils/wait_event.h>
+#endif
 #include "pgtrace.h"
 
 /*
@@ -414,4 +422,85 @@ pgtrace_persist_load(void)
         ereport(LOG,
                 (errmsg("pgtrace: %u loaded query texts were longer than pgtrace.max_query_text_len and are empty until the query runs again",
                         clipped_texts)));
+}
+
+/*
+ * Background worker "pgtrace saver": writes the dump file every
+ * pgtrace.save_interval seconds, so a crash (no shutdown save) loses at most one
+ * interval. Interval 0 turns periodic saves off; the worker then only waits for
+ * signals. SIGTERM exits without saving: on a clean shutdown the postmaster saves
+ * after all backends are gone, which is more complete. pgtrace_persist_save()
+ * uses malloc and AllocateFile/durable_rename, which need no transaction or
+ * resource owner, and it re-checks pgtrace.save on every call.
+ */
+void
+pgtrace_saver_register(void)
+{
+    BackgroundWorker worker;
+
+    memset(&worker, 0, sizeof(worker));
+    /* A connection to no database (like the logical replication launcher) only so
+     * the worker gets a backend status entry and shows in pg_stat_activity. */
+    worker.bgw_flags = BGWORKER_SHMEM_ACCESS | BGWORKER_BACKEND_DATABASE_CONNECTION;
+    worker.bgw_start_time = BgWorkerStart_ConsistentState;
+    worker.bgw_restart_time = 60;
+    strlcpy(worker.bgw_library_name, "pgtrace", BGW_MAXLEN);
+    strlcpy(worker.bgw_function_name, "pgtrace_saver_main", BGW_MAXLEN);
+    strlcpy(worker.bgw_name, "pgtrace saver", BGW_MAXLEN);
+    strlcpy(worker.bgw_type, "pgtrace saver", BGW_MAXLEN);
+    RegisterBackgroundWorker(&worker);
+}
+
+void
+pgtrace_saver_main(Datum arg)
+{
+    TimestampTz last_save;
+    uint32 wait_event;
+
+    pqsignal(SIGHUP, SignalHandlerForConfigReload);
+    pqsignal(SIGTERM, SignalHandlerForShutdownRequest);
+    BackgroundWorkerUnblockSignals();
+    BackgroundWorkerInitializeConnection(NULL, NULL, 0);
+
+#if PG_VERSION_NUM >= 170000
+    wait_event = WaitEventExtensionNew("PgTraceSaverMain");
+#else
+    wait_event = PG_WAIT_EXTENSION;
+#endif
+
+    last_save = GetCurrentTimestamp();
+    for (;;)
+    {
+        int flags = WL_LATCH_SET | WL_EXIT_ON_PM_DEATH;
+        long timeout = -1;
+
+        if (ShutdownRequestPending)
+            proc_exit(0);
+        if (ConfigReloadPending)
+        {
+            ConfigReloadPending = false;
+            ProcessConfigFile(PGC_SIGHUP);
+        }
+
+        if (pgtrace_save_interval > 0)
+        {
+            TimestampTz now = GetCurrentTimestamp();
+            long interval_ms = (long)pgtrace_save_interval * 1000L;
+            long elapsed_ms = TimestampDifferenceMilliseconds(last_save, now);
+
+            if (elapsed_ms >= interval_ms)
+            {
+                pgtrace_persist_save();
+                last_save = GetCurrentTimestamp();
+                elapsed_ms = 0;
+            }
+            timeout = interval_ms - elapsed_ms;
+            flags |= WL_TIMEOUT;
+        }
+
+        (void)WaitLatch(MyLatch, flags, timeout, wait_event);
+        ResetLatch(MyLatch);
+        /* Absorbs proc-signal barriers: DROP DATABASE waits for every process. */
+        CHECK_FOR_INTERRUPTS();
+    }
 }
