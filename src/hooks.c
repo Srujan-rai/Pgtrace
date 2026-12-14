@@ -9,6 +9,7 @@
 #include <nodes/parsenodes.h>
 #include <nodes/nodeFuncs.h>
 #include <access/parallel.h>
+#include <access/xact.h>
 #include <parser/analyze.h>
 #include <mb/pg_wchar.h>
 #include <utils/hsearch.h>
@@ -250,6 +251,27 @@ pgtrace_record_error(uint64 fp)
     pgtrace_metrics_record_failure();
 }
 
+/*
+ * The flag only has to survive the unwind from the innermost catch out through the
+ * enclosing ones, all of which run before the (sub)transaction abort. Clearing it there
+ * means an error caught by an exception block (which always aborts its subtransaction)
+ * cannot hide a later error of the enclosing statement.
+ */
+static void
+pgtrace_xact_callback(XactEvent event, void *arg)
+{
+    if (event == XACT_EVENT_ABORT || event == XACT_EVENT_PARALLEL_ABORT)
+        error_attributed = false;
+}
+
+static void
+pgtrace_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
+                         SubTransactionId parentSubid, void *arg)
+{
+    if (event == SUBXACT_EVENT_ABORT_SUB)
+        error_attributed = false;
+}
+
 #if PG_VERSION_NUM >= 180000
 static void
 pgtrace_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
@@ -460,6 +482,9 @@ pgtrace_ExecutorEnd(QueryDesc *queryDesc)
 }
 void pgtrace_init_hooks(void)
 {
+    RegisterXactCallback(pgtrace_xact_callback, NULL);
+    RegisterSubXactCallback(pgtrace_subxact_callback, NULL);
+
     prev_ExecutorStart = ExecutorStart_hook;
     ExecutorStart_hook = pgtrace_ExecutorStart;
 

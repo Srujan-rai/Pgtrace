@@ -34,3 +34,19 @@ DROP TABLE fin_t;
 DROP FUNCTION fin_trg();
 DROP FUNCTION probe_loop_fn(int);
 DROP TABLE zt;
+
+-- C: an error caught inside a function called from the select list, then a later error of
+-- the outer statement within the same ExecutorRun call (no new hook entry in between).
+CREATE TABLE zt2 AS SELECT 0 AS z;
+CREATE FUNCTION probe_sub_fn(x int) RETURNS int LANGUAGE plpgsql AS $$
+BEGIN
+    IF x = 1 THEN PERFORM 1/z FROM zt2; END IF;
+    RETURN x;
+EXCEPTION WHEN others THEN RETURN 0;
+END $$;
+SELECT probe_sub_fn(g) AS probe_sub, 1/(g-100) FROM generate_series(1, 5) g;
+SELECT probe_sub_fn(g) AS probe_sub, 1/(g-3) FROM generate_series(1, 5) g;
+SELECT error_code, error_count >= 1 AS recorded FROM pgtrace_failing_queries
+ WHERE query ILIKE '%probe_sub%' AND error_code = '22012';
+DROP FUNCTION probe_sub_fn(int);
+DROP TABLE zt2;
