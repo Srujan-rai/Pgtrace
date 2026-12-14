@@ -6,10 +6,13 @@
 #include <catalog/pg_authid.h>
 #include <commands/dbcommands.h>
 #include <nodes/parsenodes.h>
+#include <parser/analyze.h>
 #include "pgtrace.h"
+#include "normalize.h"
 
 static ExecutorStart_hook_type prev_ExecutorStart = NULL;
 static ExecutorEnd_hook_type prev_ExecutorEnd = NULL;
+static post_parse_analyze_hook_type prev_post_parse_analyze = NULL;
 
 #define PGTRACE_MAX_EXECUTOR_DEPTH 32
 
@@ -21,6 +24,7 @@ static uint64 fingerprints[PGTRACE_MAX_EXECUTOR_DEPTH];
  * The text of this statement alone: sourceText may hold several statements (a
  * multi-statement simple query, a function body), so clip it to the statement's
  * location when the planner recorded one. Returns a palloc'd string or NULL.
+ * Only used as hash input for the queryId == 0 fallback; never stored.
  */
 static char *
 pgtrace_statement_text(QueryDesc *qd)
@@ -49,7 +53,7 @@ pgtrace_statement_text(QueryDesc *qd)
 
 /*
  * Identity of a query: the core's queryId when it was computed (EnableQueryId() in
- * _PG_init makes that the default), else a fingerprint of the normalized text.
+ * _PG_init makes that the default), else a fingerprint of the hand-normalized text.
  */
 uint64
 pgtrace_query_identity(QueryDesc *qd)
@@ -68,6 +72,45 @@ pgtrace_query_identity(QueryDesc *qd)
     id = pgtrace_compute_fingerprint(text);
     pfree(text);
     return id;
+}
+
+/*
+ * Stored query text is produced here, as pg_stat_statements does: from the parser's
+ * constant locations (JumbleState), so every literal (quoted, dollar-quoted, E'',
+ * numeric in any syntax) becomes $n. The entry is created with calls = 0 and gets
+ * its counters at ExecutorEnd.
+ */
+static void
+pgtrace_post_parse_analyze(ParseState *pstate, Query *query, JumbleState *jstate)
+{
+    uint64 query_id;
+    int loc;
+    int len;
+    const char *src;
+    char *text;
+
+    if (prev_post_parse_analyze)
+        prev_post_parse_analyze(pstate, query, jstate);
+
+    query_id = (uint64)query->queryId;
+    if (!pgtrace_query_hash || !jstate || query_id == 0 ||
+        query->commandType == CMD_UTILITY || !pstate->p_sourcetext)
+        return;
+
+    if (pgtrace_hash_exists(query_id))
+        return;
+
+    /* Build the text outside any lock. */
+    loc = query->stmt_location;
+    len = query->stmt_len;
+    src = CleanQuerytext(pstate->p_sourcetext, &loc, &len);
+    if (jstate->clocations_count > 0)
+        text = pgtrace_generate_normalized_query(jstate, src, loc, &len);
+    else
+        text = pnstrdup(src, len);
+
+    pgtrace_hash_create(query_id, text);
+    pfree(text);
 }
 
 static void
@@ -153,18 +196,11 @@ pgtrace_ExecutorEnd(QueryDesc *queryDesc)
             }
         }
 
-        {
-            char *stmt = pgtrace_statement_text(queryDesc);
-            char *norm_text = stmt ? pgtrace_normalize_query(stmt) : NULL;
-
-            pgtrace_hash_record(fp, norm_text, (double)ms,
-                                app_name, user_name, db_name, req_id,
-                                rows_scanned, rows_returned);
-            if (norm_text)
-                pfree(norm_text);
-            if (stmt)
-                pfree(stmt);
-        }
+        /* Text comes from post-parse analysis; an entry created here (no parse-time
+         * entry, or queryId == 0) gets empty text, never the raw statement. */
+        pgtrace_hash_record(fp, NULL, (double)ms,
+                            app_name, user_name, db_name, req_id,
+                            rows_scanned, rows_returned);
 
         if (ms > pgtrace_slow_query_ms)
         {
@@ -212,10 +248,14 @@ void pgtrace_init_hooks(void)
 
     prev_ExecutorEnd = ExecutorEnd_hook;
     ExecutorEnd_hook = pgtrace_ExecutorEnd;
+
+    prev_post_parse_analyze = post_parse_analyze_hook;
+    post_parse_analyze_hook = pgtrace_post_parse_analyze;
 }
 
 void pgtrace_remove_hooks(void)
 {
     ExecutorStart_hook = prev_ExecutorStart;
     ExecutorEnd_hook = prev_ExecutorEnd;
+    post_parse_analyze_hook = prev_post_parse_analyze;
 }

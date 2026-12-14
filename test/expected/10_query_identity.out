@@ -17,10 +17,10 @@ SELECT 1 AS probe_a WHERE 2 = 2;
        1
 (1 row)
 
-SELECT calls, query FROM pgtrace_query_stats WHERE query LIKE '%probe_a%';
- calls |              query              
--------+---------------------------------
-     2 | select ? as probe_a where ? = ?
+SELECT calls, query FROM pgtrace_query_stats WHERE query ILIKE '%probe_a%';
+ calls |               query                
+-------+------------------------------------
+     2 | SELECT $1 AS probe_a WHERE $2 = $3
 (1 row)
 
 -- Prepared statement executions share one entry.
@@ -37,10 +37,10 @@ EXECUTE p(2);
        2
 (1 row)
 
-SELECT calls, query FROM pgtrace_query_stats WHERE query LIKE '%probe_b%';
+SELECT calls, query FROM pgtrace_query_stats WHERE query ILIKE '%probe_b%';
  calls |                 query                  
 -------+----------------------------------------
-     2 | prepare p(int) as select $1 as probe_b
+     2 | PREPARE p(int) AS SELECT $1 AS probe_b
 (1 row)
 
 DEALLOCATE p;
@@ -53,10 +53,10 @@ SELECT c1 FROM t1;
   1
 (1 row)
 
-SELECT query FROM pgtrace_query_stats WHERE query LIKE '%from t1%';
+SELECT query FROM pgtrace_query_stats WHERE query ILIKE '%from t1%';
        query       
 -------------------
- select c1 from t1
+ SELECT c1 FROM t1
 (1 row)
 
 DROP TABLE t1;

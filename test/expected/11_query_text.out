@@ -17,7 +17,7 @@ SHOW pgtrace.max_query_text_len;
 (1 row)
 
 -- A long multibyte statement is truncated on a character boundary (the 14-byte
--- prefix 'select -? as "' puts byte 1023 in the middle of an 'é').
+-- prefix 'SELECT $1 AS "' puts byte 1023 in the middle of an 'é').
 SET client_min_messages = warning;
 \set ECHO none
  ééééééééééééééééééééééééééééééé 
@@ -30,7 +30,7 @@ SELECT octet_length(query) AS bytes,
        octet_length(query) <= 1023 AS fits,
        query IS NOT NULL AS ok,
        right(query, 1) = 'é' AS whole_char
-FROM pgtrace_query_stats WHERE query LIKE 'select -? as "é%';
+FROM pgtrace_query_stats WHERE query LIKE 'SELECT $1 AS "é%';
  bytes | fits | ok | whole_char 
 -------+------+----+------------
   1022 | t    | t  | t

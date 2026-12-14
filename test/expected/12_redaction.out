@@ -1,0 +1,108 @@
+SELECT pgtrace_reset();
+ pgtrace_reset 
+---------------
+ 
+(1 row)
+
+-- Literal values never reach the stored query text. Aliases are not part of the
+-- queryId, so each probe gets a distinct cast to keep it in its own entry.
+SELECT $$s3cret_a$$::text AS probe_r1;
+ probe_r1 
+----------
+ s3cret_a
+(1 row)
+
+SELECT $t$s3cret_b$t$::varchar AS probe_r2;
+ probe_r2 
+----------
+ s3cret_b
+(1 row)
+
+SELECT E'x\'s3cret_c'::bpchar AS probe_r3;
+  probe_r3  
+------------
+ x's3cret_c
+(1 row)
+
+SELECT 1e10 AS probe_r4;
+  probe_r4   
+-------------
+ 10000000000
+(1 row)
+
+-- 0x1F and 1_000 are PG16+ syntax; on 15 run the equivalent plain literals so the
+-- output is identical.
+\set ECHO none
+ probe_r5 
+----------
+       31
+(1 row)
+
+ probe_r6 
+----------
+     1000
+(1 row)
+
+SELECT count(*) AS probes FROM pgtrace_query_stats WHERE query ~ 'probe_r[1-6]';
+ probes 
+--------
+      6
+(1 row)
+
+SELECT NOT EXISTS (SELECT 1 FROM pgtrace_query_stats
+                   WHERE query ~ 's3cret|1e10|0x1F|1_000') AS redacted;
+ redacted 
+----------
+ t
+(1 row)
+
+SELECT query FROM pgtrace_query_stats WHERE query ~ 'probe_r[1-6]' ORDER BY query;
+             query              
+--------------------------------
+ SELECT $1 AS probe_r4
+ SELECT $1::bpchar AS probe_r3
+ SELECT $1::int2 AS probe_r5
+ SELECT $1::int8 AS probe_r6
+ SELECT $1::text AS probe_r1
+ SELECT $1::varchar AS probe_r2
+(6 rows)
+
+-- Statements differing only by a comment share one entry (queryId identity).
+SELECT 1::float4 AS probe_c /* c1 */;
+ probe_c 
+---------
+       1
+(1 row)
+
+SELECT 1::float4 AS probe_c /* c2 */;
+ probe_c 
+---------
+       1
+(1 row)
+
+SELECT calls, query FROM pgtrace_query_stats WHERE query ILIKE '%probe_c%';
+ calls |                 query                 
+-------+---------------------------------------
+     2 | SELECT $1::float4 AS probe_c /* c1 */
+(1 row)
+
+-- Each statement of a multi-statement string stores only its own text.
+SELECT 1::oid AS probe_x \; SELECT 2::float8 AS probe_y;
+ probe_x 
+---------
+       1
+(1 row)
+
+ probe_y 
+---------
+       2
+(1 row)
+
+SELECT query FROM pgtrace_query_stats
+WHERE query ILIKE '%probe_x%' OR query ILIKE '%probe_y%' ORDER BY query;
+            query             
+------------------------------
+ SELECT $1::float8 AS probe_y
+ SELECT $1::oid AS probe_x
+(2 rows)
+

@@ -12,7 +12,8 @@ OBJS = \
     src/slow_query.o \
     src/error_track.o \
     src/error_hook.o \
-    src/audit.o
+    src/audit.o \
+    src/normalize.o
 
 DATA = pgtrace--0.3.sql pgtrace--0.4.sql pgtrace--0.3--0.4.sql
 
