@@ -34,7 +34,7 @@ compare_doubles(const void *a, const void *b)
 }
 
 static int
-bucket_for_latency(long ms)
+bucket_for_latency(double ms)
 {
     if (ms <= 5)
         return 0;
@@ -49,7 +49,7 @@ bucket_for_latency(long ms)
     return 5;
 }
 
-void pgtrace_record_query(long duration_ms, bool failed)
+void pgtrace_record_query(double duration_ms)
 {
     if (!pgtrace_enabled || !pgtrace_metrics)
         return;
@@ -58,14 +58,22 @@ void pgtrace_record_query(long duration_ms, bool failed)
 
     pgtrace_metrics->queries_total++;
 
-    if (failed)
-        pgtrace_metrics->queries_failed++;
-
     if (duration_ms > pgtrace_slow_query_ms)
         pgtrace_metrics->slow_queries++;
 
     pgtrace_metrics->latency_buckets[bucket_for_latency(duration_ms)]++;
 
+    LWLockRelease(&pgtrace_metrics->lock);
+}
+
+/* Called on the error path: lock-only. */
+void pgtrace_metrics_record_failure(void)
+{
+    if (!pgtrace_enabled || !pgtrace_metrics)
+        return;
+
+    LWLockAcquire(&pgtrace_metrics->lock, LW_EXCLUSIVE);
+    pgtrace_metrics->queries_failed++;
     LWLockRelease(&pgtrace_metrics->lock);
 }
 
@@ -439,25 +447,12 @@ PGDLLEXPORT Datum pgtrace_internal_failing_queries(PG_FUNCTION_ARGS)
         char *query_text = state->texts[funcctx->call_cntr];
         HeapTuple tuple;
         ErrorTrackEntry *entry = &snapshot[funcctx->call_cntr];
-        char sqlstate_str[6];
         MemoryContext oldcxt;
 
         values[0] = UInt64GetDatum(entry->fingerprint);
 
-        /* Unpack the 6-bit-per-char SQLSTATE encoding back into the 5-char string */
-        {
-            unsigned int packed = entry->sqlstate;
-            int k;
-            for (k = 4; k >= 0; k--)
-            {
-                sqlstate_str[k] = (char)((packed & 0x3F) + '0');
-                packed >>= 6;
-            }
-            sqlstate_str[5] = '\0';
-        }
-
         oldcxt = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
-        values[1] = PointerGetDatum(cstring_to_text(sqlstate_str));
+        values[1] = PointerGetDatum(cstring_to_text(unpack_sql_state((int)entry->sqlstate)));
         MemoryContextSwitchTo(oldcxt);
 
         values[2] = UInt64GetDatum(entry->error_count);

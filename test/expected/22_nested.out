@@ -1,0 +1,111 @@
+SELECT pgtrace_reset();
+ pgtrace_reset 
+---------------
+ 
+(1 row)
+
+-- Nested executors (PL/pgSQL) are each recorded once, with their own timing.
+CREATE TABLE n1 AS SELECT 1 AS z;
+CREATE FUNCTION nest_f() RETURNS int LANGUAGE plpgsql AS $$
+BEGIN
+  FOR i IN 1..3 LOOP
+    PERFORM z AS probe_inner FROM n1;
+  END LOOP;
+  RETURN 1;
+END $$;
+SELECT nest_f() AS probe_outer;
+ probe_outer 
+-------------
+           1
+(1 row)
+
+SELECT calls FROM pgtrace_query_stats WHERE query ILIKE '%probe_inner%';
+ calls 
+-------
+     3
+(1 row)
+
+SELECT calls, total_time_ms > 0 AS timed FROM pgtrace_query_stats WHERE query ILIKE '%probe_outer%';
+ calls | timed 
+-------+-------
+     1 | t
+(1 row)
+
+-- An error in a nested statement is attributed to that statement only, not again
+-- to the statement that called it.
+CREATE FUNCTION nest_g(d int) RETURNS int LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM z / d AS probe_ginner FROM n1;
+  RETURN 1;
+END $$;
+SELECT nest_g(1) AS probe_gouter;
+ probe_gouter 
+--------------
+            1
+(1 row)
+
+SELECT nest_g(0) AS probe_gouter;
+ERROR:  division by zero
+CONTEXT:  SQL statement "SELECT z / d AS probe_ginner FROM n1"
+PL/pgSQL function nest_g(integer) line 3 at PERFORM
+SELECT calls, errors FROM pgtrace_query_stats WHERE query ILIKE '%probe_ginner%';
+ calls | errors 
+-------+--------
+     1 |      1
+(1 row)
+
+SELECT calls, errors FROM pgtrace_query_stats WHERE query ILIKE '%probe_gouter%';
+ calls | errors 
+-------+--------
+     1 |      0
+(1 row)
+
+SELECT error_code, error_count FROM pgtrace_failing_queries WHERE query ILIKE '%probe_g%';
+ error_code | error_count 
+------------+-------------
+ 22012      |           1
+(1 row)
+
+-- An error caught by a PL/pgSQL EXCEPTION block still counts for the inner statement;
+-- the caller succeeds. (% rather than /: an alias alone does not change the queryId.)
+CREATE FUNCTION nest_h(d int) RETURNS int LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM z % d AS probe_hinner FROM n1;
+  RETURN 1;
+EXCEPTION WHEN division_by_zero THEN
+  RETURN 0;
+END $$;
+SELECT nest_h(1) AS probe_houter;
+ probe_houter 
+--------------
+            1
+(1 row)
+
+SELECT nest_h(0) AS probe_houter;
+ probe_houter 
+--------------
+            0
+(1 row)
+
+SELECT calls, errors FROM pgtrace_query_stats WHERE query ILIKE '%probe_hinner%';
+ calls | errors 
+-------+--------
+     1 |      1
+(1 row)
+
+SELECT calls, errors FROM pgtrace_query_stats WHERE query ILIKE '%probe_houter%';
+ calls | errors 
+-------+--------
+     2 |      0
+(1 row)
+
+SELECT error_code, error_count FROM pgtrace_failing_queries WHERE query ILIKE '%probe_h%';
+ error_code | error_count 
+------------+-------------
+ 22012      |           1
+(1 row)
+
+DROP FUNCTION nest_f();
+DROP FUNCTION nest_g(int);
+DROP FUNCTION nest_h(int);
+DROP TABLE n1;

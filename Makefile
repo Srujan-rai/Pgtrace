@@ -11,7 +11,6 @@ OBJS = \
     src/query_hash.o \
     src/slow_query.o \
     src/error_track.o \
-    src/error_hook.o \
     src/audit.o \
     src/normalize.o
 

@@ -1,0 +1,41 @@
+SELECT pgtrace_reset();
+ pgtrace_reset 
+---------------
+ 
+(1 row)
+
+-- A statement_timeout cancel is recorded as 57014 against the cancelled statement.
+SELECT pg_sleep(0) AS probe_cancel;
+ probe_cancel 
+--------------
+ 
+(1 row)
+
+SET statement_timeout = '50ms';
+SELECT pg_sleep(1) AS probe_cancel;
+ERROR:  canceling statement due to statement timeout
+RESET statement_timeout;
+SELECT 1 AS probe_cancel_after;
+ probe_cancel_after 
+--------------------
+                  1
+(1 row)
+
+SELECT calls, errors FROM pgtrace_query_stats WHERE query ILIKE '%AS probe_cancel';
+ calls | errors 
+-------+--------
+     1 |      1
+(1 row)
+
+SELECT error_code, error_count FROM pgtrace_failing_queries WHERE query ILIKE '%AS probe_cancel';
+ error_code | error_count 
+------------+-------------
+ 57014      |           1
+(1 row)
+
+SELECT calls FROM pgtrace_query_stats WHERE query ILIKE '%probe_cancel_after%';
+ calls 
+-------
+     1
+(1 row)
+

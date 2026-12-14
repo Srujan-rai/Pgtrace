@@ -1,5 +1,6 @@
 #include <postgres.h>
 #include <executor/executor.h>
+#include <executor/instrument.h>
 #include <utils/timestamp.h>
 #include <tcop/utility.h>
 #include <miscadmin.h>
@@ -15,14 +16,10 @@
 #include "normalize.h"
 
 static ExecutorStart_hook_type prev_ExecutorStart = NULL;
+static ExecutorRun_hook_type prev_ExecutorRun = NULL;
+static ExecutorFinish_hook_type prev_ExecutorFinish = NULL;
 static ExecutorEnd_hook_type prev_ExecutorEnd = NULL;
 static post_parse_analyze_hook_type prev_post_parse_analyze = NULL;
-
-#define PGTRACE_MAX_EXECUTOR_DEPTH 32
-
-static int executor_depth = 0;
-static TimestampTz start_times[PGTRACE_MAX_EXECUTOR_DEPTH];
-static uint64 fingerprints[PGTRACE_MAX_EXECUTOR_DEPTH];
 
 /*
  * The text of this statement alone: sourceText may hold several statements (a
@@ -189,43 +186,129 @@ pgtrace_post_parse_analyze(ParseState *pstate, Query *query, JumbleState *jstate
 }
 
 /*
+ * Set when an executor error has been recorded, so that the enclosing executors the
+ * error unwinds through (nested statements) do not record it again. Cleared when the
+ * next executor starts.
+ */
+static bool error_attributed = false;
+
+/*
  * Parallel workers run the leader's plan (same queryId) without parse analysis.
  * Like pg_stat_statements, record nothing in them: the leader's ExecutorEnd
  * accounts for the whole statement once.
  */
+static inline bool
+pgtrace_tracking(void)
+{
+    return pgtrace_query_hash != NULL && !IsParallelWorker();
+}
+
 static void
 pgtrace_ExecutorStart(QueryDesc *queryDesc, int eflags)
 {
-    if (IsParallelWorker())
-    {
-        if (prev_ExecutorStart)
-            prev_ExecutorStart(queryDesc, eflags);
-        else
-            standard_ExecutorStart(queryDesc, eflags);
-        return;
-    }
-
-    if (executor_depth < PGTRACE_MAX_EXECUTOR_DEPTH)
-    {
-        start_times[executor_depth] = GetCurrentTimestamp();
-        fingerprints[executor_depth] = pgtrace_query_identity(queryDesc);
-        pgtrace_set_current_fingerprint(fingerprints[executor_depth]);
-    }
-    executor_depth++;
-
     if (prev_ExecutorStart)
         prev_ExecutorStart(queryDesc, eflags);
     else
         standard_ExecutorStart(queryDesc, eflags);
+
+    if (!pgtrace_tracking())
+        return;
+
+    error_attributed = false;
+
+    /* Statement timing (Run + Finish), as pg_stat_statements does. */
+    if (queryDesc->totaltime == NULL)
+    {
+        MemoryContext oldcxt = MemoryContextSwitchTo(queryDesc->estate->es_query_cxt);
+
+        queryDesc->totaltime = InstrAlloc(1, INSTRUMENT_ALL, false);
+        MemoryContextSwitchTo(oldcxt);
+    }
+}
+
+/*
+ * Called in PG_CATCH while an error unwinds through ExecutorRun/ExecutorFinish. The
+ * innermost executor records it; lock-only, no catalog access, no palloc.
+ */
+static void
+pgtrace_record_error(uint64 fp)
+{
+    uint32 sqlstate;
+
+    if (error_attributed || fp == 0)
+        return;
+    error_attributed = true;
+
+    sqlstate = (uint32)geterrcode();
+    pgtrace_error_record(fp, sqlstate);
+    pgtrace_hash_record_error(fp);
+    pgtrace_metrics_record_failure();
+}
+
+#if PG_VERSION_NUM >= 180000
+static void
+pgtrace_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count)
+#else
+static void
+pgtrace_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count,
+                    bool execute_once)
+#endif
+{
+    volatile uint64 fp = 0;
+
+    /* Computed before PG_TRY: the queryId == 0 fallback pallocs. */
+    if (pgtrace_tracking())
+        fp = pgtrace_query_identity(queryDesc);
+
+    PG_TRY();
+    {
+#if PG_VERSION_NUM >= 180000
+        if (prev_ExecutorRun)
+            prev_ExecutorRun(queryDesc, direction, count);
+        else
+            standard_ExecutorRun(queryDesc, direction, count);
+#else
+        if (prev_ExecutorRun)
+            prev_ExecutorRun(queryDesc, direction, count, execute_once);
+        else
+            standard_ExecutorRun(queryDesc, direction, count, execute_once);
+#endif
+    }
+    PG_CATCH();
+    {
+        pgtrace_record_error(fp);
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+}
+
+static void
+pgtrace_ExecutorFinish(QueryDesc *queryDesc)
+{
+    volatile uint64 fp = 0;
+
+    if (pgtrace_tracking())
+        fp = pgtrace_query_identity(queryDesc);
+
+    PG_TRY();
+    {
+        if (prev_ExecutorFinish)
+            prev_ExecutorFinish(queryDesc);
+        else
+            standard_ExecutorFinish(queryDesc);
+    }
+    PG_CATCH();
+    {
+        pgtrace_record_error(fp);
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
 }
 
 static void
 pgtrace_ExecutorEnd(QueryDesc *queryDesc)
 {
-    TimestampTz end;
-    long secs;
-    int usecs;
-    long ms;
+    double ms = 0.0;
     const char *app_name;
     const char *user_name;
     const char *db_name;
@@ -233,10 +316,9 @@ pgtrace_ExecutorEnd(QueryDesc *queryDesc)
     int64 rows_returned;
     int64 rows_scanned;
     PlanState *plan_state;
-    TimestampTz start;
     uint64 fp;
 
-    if (IsParallelWorker())
+    if (!pgtrace_tracking())
     {
         if (prev_ExecutorEnd)
             prev_ExecutorEnd(queryDesc);
@@ -245,31 +327,16 @@ pgtrace_ExecutorEnd(QueryDesc *queryDesc)
         return;
     }
 
-    executor_depth--;
+    fp = pgtrace_query_identity(queryDesc);
 
-    if (executor_depth >= 0 && executor_depth < PGTRACE_MAX_EXECUTOR_DEPTH)
+    if (queryDesc->totaltime)
     {
-        start = start_times[executor_depth];
-        fp = fingerprints[executor_depth];
-    }
-    else
-    {
-        start = GetCurrentTimestamp();
-        fp = 0;
+        /* Make sure stats accumulation is done (as pg_stat_statements does). */
+        InstrEndLoop(queryDesc->totaltime);
+        ms = queryDesc->totaltime->total * 1000.0;
     }
 
-    end = GetCurrentTimestamp();
-
-    TimestampDifference(start, end, &secs, &usecs);
-    ms = secs * 1000 + usecs / 1000;
-
-    pgtrace_record_query(ms, false);
-
-    /* Restore the parent query's fingerprint for error attribution */
-    if (executor_depth > 0 && executor_depth <= PGTRACE_MAX_EXECUTOR_DEPTH)
-        pgtrace_set_current_fingerprint(fingerprints[executor_depth - 1]);
-    else
-        pgtrace_set_current_fingerprint(0);
+    pgtrace_record_query(ms);
 
     if (fp != 0)
     {
@@ -301,7 +368,7 @@ pgtrace_ExecutorEnd(QueryDesc *queryDesc)
             const char *cached = parse_cache_lookup(fp);
             char *text = cached ? pstrdup(cached) : NULL;
 
-            pgtrace_hash_record(fp, text, (double)ms,
+            pgtrace_hash_record(fp, text, ms,
                                 app_name, user_name, db_name, req_id,
                                 rows_scanned, rows_returned);
             if (text)
@@ -310,7 +377,7 @@ pgtrace_ExecutorEnd(QueryDesc *queryDesc)
 
         if (ms > pgtrace_slow_query_ms)
         {
-            pgtrace_slow_query_record(fp, (double)ms,
+            pgtrace_slow_query_record(fp, ms,
                                       app_name, user_name, rows_returned);
         }
 
@@ -338,7 +405,7 @@ pgtrace_ExecutorEnd(QueryDesc *queryDesc)
             }
 
             pgtrace_audit_record(fp, op_type,
-                                 user_name, db_name, rows_returned, (double)ms);
+                                 user_name, db_name, rows_returned, ms);
         }
     }
 
@@ -352,6 +419,12 @@ void pgtrace_init_hooks(void)
     prev_ExecutorStart = ExecutorStart_hook;
     ExecutorStart_hook = pgtrace_ExecutorStart;
 
+    prev_ExecutorRun = ExecutorRun_hook;
+    ExecutorRun_hook = pgtrace_ExecutorRun;
+
+    prev_ExecutorFinish = ExecutorFinish_hook;
+    ExecutorFinish_hook = pgtrace_ExecutorFinish;
+
     prev_ExecutorEnd = ExecutorEnd_hook;
     ExecutorEnd_hook = pgtrace_ExecutorEnd;
 
@@ -362,6 +435,8 @@ void pgtrace_init_hooks(void)
 void pgtrace_remove_hooks(void)
 {
     ExecutorStart_hook = prev_ExecutorStart;
+    ExecutorRun_hook = prev_ExecutorRun;
+    ExecutorFinish_hook = prev_ExecutorFinish;
     ExecutorEnd_hook = prev_ExecutorEnd;
     post_parse_analyze_hook = prev_post_parse_analyze;
 }

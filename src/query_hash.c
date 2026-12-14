@@ -262,6 +262,28 @@ void pgtrace_hash_record(uint64 fingerprint, const char *norm_text, double durat
 }
 
 /*
+ * Bumps errors of an existing entry; never creates one. Called on the error path:
+ * lock-only, no catalog access, no palloc.
+ */
+void
+pgtrace_hash_record_error(uint64 fingerprint)
+{
+    LWLock *lock;
+    QueryStats *entry;
+    uint32 slot;
+
+    if (!pgtrace_query_hash || fingerprint == 0)
+        return;
+
+    lock = hash_lock();
+    LWLockAcquire(lock, LW_EXCLUSIVE);
+    entry = find_entry(fingerprint, &slot);
+    if (entry)
+        entry->errors++;
+    LWLockRelease(lock);
+}
+
+/*
  * Copies the stored text for fingerprint into buf. Returns false (buf untouched) when
  * the fingerprint is not in the table. Takes the hash lock itself, so callers must not
  * hold it.

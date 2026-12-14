@@ -39,7 +39,8 @@ void pgtrace_init_hooks(void);
 void pgtrace_remove_hooks(void);
 uint64 pgtrace_query_identity(QueryDesc *qd);
 
-void pgtrace_record_query(long duration_ms, bool failed);
+void pgtrace_record_query(double duration_ms);
+void pgtrace_metrics_record_failure(void);
 PGDLLEXPORT Datum pgtrace_internal_metrics(PG_FUNCTION_ARGS);
 PGDLLEXPORT Datum pgtrace_internal_latency(PG_FUNCTION_ARGS);
 
@@ -49,9 +50,6 @@ PGDLLEXPORT Datum pgtrace_query_count(PG_FUNCTION_ARGS);
 
 PGDLLEXPORT Datum pgtrace_internal_slow_queries(PG_FUNCTION_ARGS);
 
-void pgtrace_set_current_fingerprint(uint64 fingerprint);
-void pgtrace_init_error_hook(void);
-void pgtrace_remove_error_hook(void);
 PGDLLEXPORT Datum pgtrace_internal_failing_queries(PG_FUNCTION_ARGS);
 
 PGDLLEXPORT Datum pgtrace_internal_audit_events(PG_FUNCTION_ARGS);
