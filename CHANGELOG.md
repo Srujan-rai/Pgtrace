@@ -14,12 +14,14 @@ All notable changes to this project will be documented in this file.
 - `scan_ratio` is real: rows examined by scan nodes including filtered rows / rows returned, parallel-aware.
 - Baseline computation is O(1).
 - `pgtrace.enabled = off` stops all recording; `pgtrace_reset()` clears everything.
+- Plain `EXPLAIN` (without `ANALYZE`) is no longer recorded as an execution (it inflated `calls`, skewed averages and percentiles with 0 ms samples, and wrote audit events); `EXPLAIN ANALYZE` still counts. The `EXPLAIN ...` text no longer becomes the stored text of the explained query.
+- `last_request_id`, `last_app_name`, `last_user` and `last_database` are cut on a character boundary; a long multibyte `pgtrace.request_id` could store invalid UTF-8 and make the views fail for clients using another `client_encoding`. User name fields widened to `NAMEDATALEN`.
 
 ### Added
 
 - Query text (`query` column on `pgtrace_query_stats`, `pgtrace_alien_queries`, `pgtrace_slow_queries`, `pgtrace_failing_queries`), pg_stat_statements style, without literal values.
 - GUCs `pgtrace.max_queries` (default 5000) and `pgtrace.max_query_text_len` (default 1024).
-- `dropped_queries` on `pgtrace_metrics`: new queries not tracked because the table is full.
+- `dropped_queries` on `pgtrace_metrics`: executions (and errors) of statements not tracked because the table was full.
 - Upgrade script `pgtrace--0.3--0.4.sql`.
 - pg_regress suite and concurrency check; CI matrix PostgreSQL 15-18.
 - Docker quickstart (`docker compose up`) and overhead benchmark (`bench/overhead.sh`).

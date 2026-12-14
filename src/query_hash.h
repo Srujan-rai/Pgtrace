@@ -5,6 +5,7 @@
 #include <storage/lwlock.h>
 
 #define PGTRACE_REQUEST_ID_LEN 64
+#define PGTRACE_NAME_LEN 64       /* app name / database fields */
 #define PGTRACE_LATENCY_BUCKETS 100
 
 typedef struct QueryStats
@@ -25,9 +26,9 @@ typedef struct QueryStats
     uint64 total_rows_returned;
 
     char last_request_id[PGTRACE_REQUEST_ID_LEN];
-    char last_app_name[64];
-    char last_user[32];
-    char last_database[64];
+    char last_app_name[PGTRACE_NAME_LEN];
+    char last_user[NAMEDATALEN];
+    char last_database[PGTRACE_NAME_LEN];
 
     double latency_samples[PGTRACE_LATENCY_BUCKETS];
     uint32 sample_pos;

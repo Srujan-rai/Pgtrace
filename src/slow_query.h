@@ -9,7 +9,7 @@ typedef struct SlowQueryEntry
     double duration_ms;
     TimestampTz timestamp;
     char application_name[64];
-    char user[32];
+    char user[NAMEDATALEN];
     int64 rows_processed;
     bool valid;
 } SlowQueryEntry;

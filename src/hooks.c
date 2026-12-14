@@ -22,6 +22,16 @@ static ExecutorRun_hook_type prev_ExecutorRun = NULL;
 static ExecutorFinish_hook_type prev_ExecutorFinish = NULL;
 static ExecutorEnd_hook_type prev_ExecutorEnd = NULL;
 static post_parse_analyze_hook_type prev_post_parse_analyze = NULL;
+static ProcessUtility_hook_type prev_ProcessUtility = NULL;
+
+/*
+ * The EXPLAIN now running, if the innermost utility statement is one, for the
+ * parse-text gate below: its source string and its location in it (NULL / -1
+ * otherwise). Saved/restored around each ProcessUtility call, so nested utilities
+ * (a DO block running EXPLAIN) unwind correctly, including on error.
+ */
+static const char *utility_source = NULL;
+static int utility_location = -1;
 
 /*
  * The text of this statement alone: sourceText may hold several statements (a
@@ -174,6 +184,22 @@ pgtrace_post_parse_analyze(ParseState *pstate, Query *query, JumbleState *jstate
     if (parse_cache_lookup(query_id))
         return;
 
+    /*
+     * EXPLAIN (PG 15-17) runs parse analysis on its inner query with the EXPLAIN's
+     * source string but no location for the inner statement (0/0), so the text would
+     * be the whole "EXPLAIN ..." and could label the row for good, although plain
+     * EXPLAIN never executes it. Skip that one parse: it uses the running EXPLAIN's
+     * source string (statements inside a function body or dynamic SQL parse their own
+     * strings) and starts no later than the EXPLAIN does. Left empty, the text is
+     * filled in by the next execution that has it. Where the server records the inner
+     * statement's own location (PG 18), it starts after the keyword and is kept.
+     * PREPARE / CREATE TABLE AS / DECLARE keep their text, as pg_stat_statements
+     * does: that statement is what executes.
+     */
+    if (utility_source != NULL && pstate->p_sourcetext == utility_source &&
+        query->stmt_location <= Max(utility_location, 0))
+        return;
+
     loc = query->stmt_location;
     len = query->stmt_len;
     src = CleanQuerytext(pstate->p_sourcetext, &loc, &len);
@@ -205,11 +231,24 @@ pgtrace_tracking(void)
     return pgtrace_enabled && pgtrace_query_hash != NULL && !IsParallelWorker();
 }
 
+/*
+ * Plain EXPLAIN (no ANALYZE) runs ExecutorStart and ExecutorEnd without executing
+ * anything: not a call, so it is neither instrumented nor recorded.
+ */
+static inline bool
+pgtrace_explain_only(QueryDesc *queryDesc)
+{
+    return queryDesc->estate != NULL &&
+           (queryDesc->estate->es_top_eflags & EXEC_FLAG_EXPLAIN_ONLY) != 0;
+}
+
 static void
 pgtrace_ExecutorStart(QueryDesc *queryDesc, int eflags)
 {
+    bool explain_only = (eflags & EXEC_FLAG_EXPLAIN_ONLY) != 0;
+
     /* Row counts per plan node (no timing), so ExecutorEnd can total tuples scanned. */
-    if (pgtrace_tracking())
+    if (pgtrace_tracking() && !explain_only)
         queryDesc->instrument_options |= INSTRUMENT_ROWS;
 
     if (prev_ExecutorStart)
@@ -217,7 +256,7 @@ pgtrace_ExecutorStart(QueryDesc *queryDesc, int eflags)
     else
         standard_ExecutorStart(queryDesc, eflags);
 
-    if (!pgtrace_tracking())
+    if (!pgtrace_tracking() || explain_only)
         return;
 
     error_attributed = false;
@@ -340,6 +379,60 @@ pgtrace_ExecutorFinish(QueryDesc *queryDesc)
     PG_END_TRY();
 }
 
+/*
+ * Copies src (NULL means empty) into dst, cut to dstsize - 1 bytes on a character
+ * boundary and NUL-terminated. pg_mbcliplen does not allocate.
+ */
+static void
+pgtrace_clip_copy(char *dst, Size dstsize, const char *src)
+{
+    int len;
+
+    if (src == NULL)
+    {
+        dst[0] = '\0';
+        return;
+    }
+    len = pg_mbcliplen(src, (int)strlen(src), (int)dstsize - 1);
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
+static void
+pgtrace_ProcessUtility(PlannedStmt *pstmt, const char *queryString, bool readOnlyTree,
+                       ProcessUtilityContext context, ParamListInfo params,
+                       QueryEnvironment *queryEnv, DestReceiver *dest, QueryCompletion *qc)
+{
+    const char *save_source = utility_source;
+    int save_location = utility_location;
+
+    if (IsA(pstmt->utilityStmt, ExplainStmt))
+    {
+        utility_source = queryString;
+        utility_location = pstmt->stmt_location;
+    }
+    else
+    {
+        utility_source = NULL;
+        utility_location = -1;
+    }
+    PG_TRY();
+    {
+        if (prev_ProcessUtility)
+            prev_ProcessUtility(pstmt, queryString, readOnlyTree, context, params,
+                                queryEnv, dest, qc);
+        else
+            standard_ProcessUtility(pstmt, queryString, readOnlyTree, context, params,
+                                    queryEnv, dest, qc);
+    }
+    PG_FINALLY();
+    {
+        utility_source = save_source;
+        utility_location = save_location;
+    }
+    PG_END_TRY();
+}
+
 /* Tuples read by scan nodes: returned plus those the node's quals filtered out. */
 typedef struct ScanCount
 {
@@ -382,15 +475,15 @@ static void
 pgtrace_ExecutorEnd(QueryDesc *queryDesc)
 {
     double ms = 0.0;
-    const char *app_name;
-    const char *user_name;
-    const char *db_name;
-    const char *req_id;
+    char app_name[PGTRACE_NAME_LEN];
+    char user_name[NAMEDATALEN];
+    char db_name[PGTRACE_NAME_LEN];
+    char req_id[PGTRACE_REQUEST_ID_LEN];
     int64 rows_returned;
     int64 rows_scanned;
     uint64 fp;
 
-    if (!pgtrace_tracking())
+    if (!pgtrace_tracking() || pgtrace_explain_only(queryDesc))
     {
         if (prev_ExecutorEnd)
             prev_ExecutorEnd(queryDesc);
@@ -412,10 +505,12 @@ pgtrace_ExecutorEnd(QueryDesc *queryDesc)
 
     if (fp != 0)
     {
-        app_name = application_name ? application_name : "";
-        user_name = GetUserNameFromId(GetUserId(), false);
-        db_name = get_database_name(MyDatabaseId);
-        req_id = pgtrace_request_id ? pgtrace_request_id : "";
+        /* Clipped on a character boundary to the shared fields' sizes before any
+         * lock is taken, so shared memory never holds a split multibyte character. */
+        pgtrace_clip_copy(app_name, sizeof(app_name), application_name);
+        pgtrace_clip_copy(user_name, sizeof(user_name), GetUserNameFromId(GetUserId(), false));
+        pgtrace_clip_copy(db_name, sizeof(db_name), get_database_name(MyDatabaseId));
+        pgtrace_clip_copy(req_id, sizeof(req_id), pgtrace_request_id);
         rows_returned = (queryDesc->estate && queryDesc->estate->es_processed) ? queryDesc->estate->es_processed : 0;
 
         rows_scanned = rows_returned;
@@ -500,6 +595,9 @@ void pgtrace_init_hooks(void)
 
     prev_post_parse_analyze = post_parse_analyze_hook;
     post_parse_analyze_hook = pgtrace_post_parse_analyze;
+
+    prev_ProcessUtility = ProcessUtility_hook;
+    ProcessUtility_hook = pgtrace_ProcessUtility;
 }
 
 void pgtrace_remove_hooks(void)
@@ -509,4 +607,5 @@ void pgtrace_remove_hooks(void)
     ExecutorFinish_hook = prev_ExecutorFinish;
     ExecutorEnd_hook = prev_ExecutorEnd;
     post_parse_analyze_hook = prev_post_parse_analyze;
+    ProcessUtility_hook = prev_ProcessUtility;
 }

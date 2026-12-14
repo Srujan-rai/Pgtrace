@@ -17,7 +17,7 @@ typedef struct AuditEvent
 {
     uint64 fingerprint;
     AuditOpType op_type;
-    char user[32];
+    char user[NAMEDATALEN];
     char database[64];
     int64 rows_affected;
     double duration_ms;
