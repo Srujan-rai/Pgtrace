@@ -82,8 +82,8 @@ PG_FUNCTION_INFO_V1(pgtrace_internal_metrics);
 PGDLLEXPORT Datum pgtrace_internal_metrics(PG_FUNCTION_ARGS)
 {
     TupleDesc tupdesc;
-    Datum values[3];
-    bool nulls[3] = {false, false, false};
+    Datum values[4];
+    bool nulls[4] = {false, false, false, false};
     uint64 queries_total = 0;
     uint64 queries_failed = 0;
     uint64 slow_queries = 0;
@@ -105,6 +105,7 @@ PGDLLEXPORT Datum pgtrace_internal_metrics(PG_FUNCTION_ARGS)
     values[0] = UInt64GetDatum(queries_total);
     values[1] = UInt64GetDatum(queries_failed);
     values[2] = UInt64GetDatum(slow_queries);
+    values[3] = UInt64GetDatum(pgtrace_hash_dropped());
 
     PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
 }

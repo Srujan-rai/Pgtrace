@@ -172,6 +172,8 @@ find_or_create_entry(uint64 fingerprint, const char *norm_text, int text_len)
     return NULL;
 }
 
+static double pgtrace_hash_get_baseline_latency_locked(void);
+
 /* Byte length of text once clipped to the slot size on a character boundary. */
 static int
 clipped_text_len(const char *text)
@@ -186,7 +188,7 @@ void pgtrace_hash_record(uint64 fingerprint, const char *norm_text, double durat
                          const char *req_id, uint64 rows_scanned, uint64 rows_returned)
 {
     QueryStats *entry;
-    double baseline_latency;
+    double baseline_latency = 0.0;
     bool is_first_call;
     int text_len;
     LWLock *lock;
@@ -197,14 +199,17 @@ void pgtrace_hash_record(uint64 fingerprint, const char *norm_text, double durat
     /* Clip before locking so a multibyte character is never split. */
     text_len = clipped_text_len(norm_text);
 
-    baseline_latency = pgtrace_hash_get_baseline_latency();
-
     lock = hash_lock();
     LWLockAcquire(lock, LW_EXCLUSIVE);
+
+    /* O(1): maintained incrementally below; excludes this call's contribution. */
+    baseline_latency = pgtrace_hash_get_baseline_latency_locked();
 
     entry = find_or_create_entry(fingerprint, norm_text, text_len);
     if (entry)
     {
+        double new_avg;
+
         /* Fill in text left empty at creation (cache eviction, or first executed by
          * a backend that never parsed it). text_len was clipped before locking. */
         if (text_len > 0)
@@ -219,9 +224,15 @@ void pgtrace_hash_record(uint64 fingerprint, const char *norm_text, double durat
         }
 
         is_first_call = (entry->calls == 0);
+        if (is_first_call)
+            pgtrace_query_hash->baseline_count++;
 
         entry->calls++;
         entry->total_time_ms += duration_ms;
+
+        new_avg = entry->total_time_ms / entry->calls;
+        pgtrace_query_hash->baseline_sum += new_avg - entry->sum_avg_contrib;
+        entry->sum_avg_contrib = new_avg;
         entry->last_seen = GetCurrentTimestamp();
 
         if (duration_ms > entry->max_time_ms)
@@ -346,11 +357,18 @@ void pgtrace_hash_reset(void)
     LWLockRelease(lock);
 }
 
+/* Caller holds the hash lock. */
+static double
+pgtrace_hash_get_baseline_latency_locked(void)
+{
+    if (pgtrace_query_hash->baseline_count == 0)
+        return 0.0;
+    return pgtrace_query_hash->baseline_sum / (double)pgtrace_query_hash->baseline_count;
+}
+
 double pgtrace_hash_get_baseline_latency(void)
 {
-    double sum = 0.0;
-    uint64 count = 0;
-    uint32 i;
+    double v;
     LWLock *lock;
 
     if (!pgtrace_query_hash)
@@ -358,18 +376,25 @@ double pgtrace_hash_get_baseline_latency(void)
 
     lock = hash_lock();
     LWLockAcquire(lock, LW_SHARED);
-
-    for (i = 0; i < hash_table_size; i++)
-    {
-        QueryStats *entry = &hash_entries[i];
-        if (entry->valid && entry->calls > 0)
-        {
-            sum += (entry->total_time_ms / entry->calls);
-            count++;
-        }
-    }
-
+    v = pgtrace_hash_get_baseline_latency_locked();
     LWLockRelease(lock);
 
-    return (count > 0) ? (sum / count) : 0.0;
+    return v;
+}
+
+uint64
+pgtrace_hash_dropped(void)
+{
+    uint64 n;
+    LWLock *lock;
+
+    if (!pgtrace_query_hash)
+        return 0;
+
+    lock = hash_lock();
+    LWLockAcquire(lock, LW_SHARED);
+    n = pgtrace_query_hash->dropped;
+    LWLockRelease(lock);
+
+    return n;
 }

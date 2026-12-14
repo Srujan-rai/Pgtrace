@@ -1,0 +1,44 @@
+SELECT pgtrace_reset();
+ pgtrace_reset 
+---------------
+ 
+(1 row)
+
+-- 300 structurally distinct statements (1..300 select-list items) against 200 slots.
+\set ECHO none
+SELECT dropped_queries > 0 AS ok FROM pgtrace_metrics;
+ ok 
+----
+ t
+(1 row)
+
+SELECT pgtrace_query_count() <= 200 AS ok;
+ ok 
+----
+ t
+(1 row)
+
+SELECT pgtrace_reset();
+ pgtrace_reset 
+---------------
+ 
+(1 row)
+
+SELECT 1 AS probe_post_reset;
+ probe_post_reset 
+------------------
+                1
+(1 row)
+
+SELECT calls FROM pgtrace_query_stats WHERE query ILIKE '%probe_post_reset%';
+ calls 
+-------
+     1
+(1 row)
+
+SELECT dropped_queries FROM pgtrace_metrics;
+ dropped_queries 
+-----------------
+               0
+(1 row)
+

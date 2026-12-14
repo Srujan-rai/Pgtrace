@@ -5,14 +5,24 @@
  * pgtrace_internal_query_stats), so drop views first, then functions, then recreate
  * everything exactly as in pgtrace--0.4.sql. */
 
+DROP VIEW pgtrace_metrics;
 DROP VIEW pgtrace_alien_queries;
 DROP VIEW pgtrace_query_stats;
 DROP VIEW pgtrace_slow_queries;
 DROP VIEW pgtrace_failing_queries;
 
+DROP FUNCTION pgtrace_internal_metrics();
 DROP FUNCTION pgtrace_internal_query_stats();
 DROP FUNCTION pgtrace_internal_slow_queries();
 DROP FUNCTION pgtrace_internal_failing_queries();
+
+CREATE FUNCTION pgtrace_internal_metrics()
+RETURNS TABLE (queries_total bigint, queries_failed bigint, slow_queries bigint,
+               dropped_queries bigint)
+AS 'MODULE_PATHNAME', 'pgtrace_internal_metrics'
+LANGUAGE C STRICT;
+
+CREATE VIEW pgtrace_metrics AS SELECT * FROM pgtrace_internal_metrics();
 
 CREATE FUNCTION pgtrace_internal_query_stats()
 RETURNS TABLE (

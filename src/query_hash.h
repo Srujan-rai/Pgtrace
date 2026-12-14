@@ -33,7 +33,7 @@ typedef struct QueryStats
     uint32 sample_pos;
     uint32 sample_count;
 
-    double sum_avg_contrib; /* this entry's current avg, as counted in baseline_sum (Task 4) */
+    double sum_avg_contrib; /* this entry's current avg, as counted in baseline_sum */
 } QueryStats;
 
 /*
@@ -49,7 +49,7 @@ typedef struct PgTraceQueryHash
     uint64 num_entries;
     uint64 collisions;
     uint64 dropped;         /* inserts refused because the table was full */
-    double baseline_sum;    /* sum of entries' sum_avg_contrib (Task 4) */
+    double baseline_sum;    /* sum of entries' sum_avg_contrib */
     uint64 baseline_count;  /* number of entries contributing to baseline_sum */
 } PgTraceQueryHash;
 
@@ -67,5 +67,6 @@ QueryStats *pgtrace_hash_entry(uint32 slot);
 const char *pgtrace_hash_entry_text(uint32 slot);
 bool pgtrace_hash_lookup_text(uint64 fingerprint, char *buf, Size buflen);
 uint64 pgtrace_hash_count(void);
+uint64 pgtrace_hash_dropped(void);
 void pgtrace_hash_reset(void);
 double pgtrace_hash_get_baseline_latency(void);

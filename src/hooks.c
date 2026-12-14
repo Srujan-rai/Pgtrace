@@ -7,6 +7,7 @@
 #include <catalog/pg_authid.h>
 #include <commands/dbcommands.h>
 #include <nodes/parsenodes.h>
+#include <nodes/nodeFuncs.h>
 #include <access/parallel.h>
 #include <parser/analyze.h>
 #include <mb/pg_wchar.h>
@@ -206,6 +207,10 @@ pgtrace_tracking(void)
 static void
 pgtrace_ExecutorStart(QueryDesc *queryDesc, int eflags)
 {
+    /* Row counts per plan node (no timing), so ExecutorEnd can total tuples scanned. */
+    if (pgtrace_tracking())
+        queryDesc->instrument_options |= INSTRUMENT_ROWS;
+
     if (prev_ExecutorStart)
         prev_ExecutorStart(queryDesc, eflags);
     else
@@ -258,7 +263,11 @@ pgtrace_ExecutorRun(QueryDesc *queryDesc, ScanDirection direction, uint64 count,
 
     /* Computed before PG_TRY: the queryId == 0 fallback pallocs. */
     if (pgtrace_tracking())
+    {
         fp = pgtrace_query_identity(queryDesc);
+        /* A new entry is never an unwind, so an earlier (caught) error is behind us. */
+        error_attributed = false;
+    }
 
     PG_TRY();
     {
@@ -288,7 +297,10 @@ pgtrace_ExecutorFinish(QueryDesc *queryDesc)
     volatile uint64 fp = 0;
 
     if (pgtrace_tracking())
+    {
         fp = pgtrace_query_identity(queryDesc);
+        error_attributed = false;
+    }
 
     PG_TRY();
     {
@@ -305,6 +317,44 @@ pgtrace_ExecutorFinish(QueryDesc *queryDesc)
     PG_END_TRY();
 }
 
+/* Tuples read by scan nodes: returned plus those the node's quals filtered out. */
+typedef struct ScanCount
+{
+    double tuples;
+    bool found;
+} ScanCount;
+
+static bool
+pgtrace_scan_walker(PlanState *ps, void *context)
+{
+    ScanCount *sc = (ScanCount *) context;
+
+    if (ps == NULL)
+        return false;
+
+    switch (nodeTag(ps))
+    {
+        case T_SeqScanState:
+        case T_SampleScanState:
+        case T_IndexScanState:
+        case T_IndexOnlyScanState:
+        case T_BitmapHeapScanState:
+        case T_TidScanState:
+        case T_TidRangeScanState:
+            sc->found = true;
+            if (ps->instrument)
+            {
+                InstrEndLoop(ps->instrument);
+                sc->tuples += ps->instrument->ntuples + ps->instrument->nfiltered1;
+            }
+            break;
+        default:
+            break;
+    }
+
+    return planstate_tree_walker(ps, pgtrace_scan_walker, context);
+}
+
 static void
 pgtrace_ExecutorEnd(QueryDesc *queryDesc)
 {
@@ -315,7 +365,6 @@ pgtrace_ExecutorEnd(QueryDesc *queryDesc)
     const char *req_id;
     int64 rows_returned;
     int64 rows_scanned;
-    PlanState *plan_state;
     uint64 fp;
 
     if (!pgtrace_tracking())
@@ -347,18 +396,13 @@ pgtrace_ExecutorEnd(QueryDesc *queryDesc)
         rows_returned = (queryDesc->estate && queryDesc->estate->es_processed) ? queryDesc->estate->es_processed : 0;
 
         rows_scanned = rows_returned;
-        if (queryDesc->estate && queryDesc->planstate)
+        if (queryDesc->planstate)
         {
-            plan_state = queryDesc->planstate;
+            ScanCount sc = {0.0, false};
 
-            if (plan_state->instrument)
-            {
-                rows_scanned = plan_state->instrument->tuplecount;
-            }
-            else
-            {
-                rows_scanned = rows_returned;
-            }
+            pgtrace_scan_walker(queryDesc->planstate, &sc);
+            if (sc.found)
+                rows_scanned = (int64) sc.tuples;
         }
 
         /* Text from the parse cache, copied before the hash lock is taken; used only
