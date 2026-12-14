@@ -1,0 +1,37 @@
+{
+   "name": "pgtrace",
+   "abstract": "Per-query observability for PostgreSQL: latency percentiles, errors by SQLSTATE, new-query flags",
+   "version": "0.4.0",
+   "maintainer": "Srujan Rai <https://github.com/Srujan-rai>",
+   "license": "mit",
+   "provides": {
+      "pgtrace": {
+         "abstract": "Per-query observability for PostgreSQL",
+         "file": "pgtrace--0.4.sql",
+         "version": "0.4.0"
+      }
+   },
+   "prereqs": {
+      "runtime": {
+         "requires": {
+            "PostgreSQL": "15.0.0"
+         }
+      }
+   },
+   "resources": {
+      "bugtracker": {
+         "web": "https://github.com/Srujan-rai/Pgtrace/issues"
+      },
+      "repository": {
+         "url": "https://github.com/Srujan-rai/Pgtrace.git",
+         "web": "https://github.com/Srujan-rai/Pgtrace",
+         "type": "git"
+      }
+   },
+   "generated_by": "hand",
+   "meta-spec": {
+      "version": "1.0.0",
+      "url": "https://pgxn.org/meta/spec.txt"
+   },
+   "tags": ["monitoring", "observability", "queries", "statistics"]
+}

@@ -1,306 +1,163 @@
-Lightweight PostgreSQL extension for query tracing and latency metrics.
+# PgTrace
 
-### Overview
+Per-query observability for PostgreSQL, in shared memory: latency percentiles, errors by SQLSTATE, "new query" and anomaly flags, and request correlation, with query identity that joins to `pg_stat_statements`.
 
-Pgtrace hooks into the PostgreSQL executor to record aggregate query metrics in shared memory. It exposes views for total/failed/slow queries and a latency histogram. The design is intentionally minimal to keep overhead low.
+## Quickstart (60 seconds, local demo only)
 
-### Features
+```bash
+docker compose up
+```
 
-- Per-query fingerprinting with detailed stats (calls, errors, latency, timestamps)
-- Tracks total, failed, and slow queries (global metrics)
-- Latency histogram across 6 buckets
-- GUCs for enable/disable and slow-query threshold
-- Shared-memory metrics (cross-backend)
-- Context propagation (request_id + app/user/database correlation)
-- Per-query latency percentiles (p95, p99)
-- Structured audit events (optional, bounded buffer)
+This builds PostgreSQL 16 with PgTrace preloaded and starts a pgbench load service. The database listens on `127.0.0.1:5432`; the superuser password defaults to `pgtrace` (override with `POSTGRES_PASSWORD`). **This setup is a local demo, not a deployment recipe.**
 
-### Requirements
+```bash
+PGPASSWORD=pgtrace psql -h 127.0.0.1 -U postgres
+```
 
-- PostgreSQL 15+ (tested on PostgreSQL 16)
-- `postgresql-server-dev-16` (or matching server dev package)
-- Build tools (`make`, `gcc`/`clang`)
+```sql
+-- Slowest queries by total time, with p99 and normalized text
+SELECT fingerprint, calls, round(avg_time_ms::numeric, 3) AS avg_ms,
+       round(p99_ms::numeric, 3) AS p99_ms, query
+FROM pgtrace_query_stats LIMIT 5;
 
-### Build & Install
+-- Queries never seen before, or running anomalously
+SELECT fingerprint, is_new, is_anomalous, query FROM pgtrace_alien_queries;
+```
+
+## Why PgTrace vs pg_stat_statements
+
+- New-query and anomaly flags (`is_new`, `is_anomalous`).
+- `request_id` correlation: `SET pgtrace.request_id = '...'` and each query records the latest request, application, user and database that ran it.
+- Per-query errors by SQLSTATE (`pgtrace_failing_queries`), including cancellations, counted where they happen in the executor.
+- Per-query p95/p99 latency.
+- Joinable: `fingerprint` is the Postgres `queryId`, the same value as `pg_stat_statements.queryid`.
+
+PgTrace complements `pg_stat_statements`, it does not replace it (see Limitations).
+
+## Comparison
+
+Checked against each project's documentation (pg_stat_statements: PostgreSQL docs; pg_stat_monitor: Percona reference; pgaudit: project README).
+
+| | PgTrace | pg_stat_statements | pg_stat_monitor | pgaudit |
+|---|---|---|---|---|
+| Query text | yes (normalized, constants removed) | yes (normalized) | yes | yes (in server log) |
+| Per-query latency percentiles | p95/p99 (last 100 samples per query) | no (min/max/mean/stddev) | histogram (`resp_calls`), no percentile columns | no |
+| Per-query error codes | yes (SQLSTATE) | no (only successful executions counted) | yes (`elevel`, `sqlcode`, `message`) | no (errors go through the normal server log) |
+| New / anomalous query flags | yes | no | no | no |
+| Request correlation | `pgtrace.request_id` | no | no (`client_ip`, `application_name` only) | no |
+| Durable audit log | **no** | no | no | log-based, documented as best-effort and not transactional |
+
+Notes: pg_stat_monitor and pg_stat_statements persist their statistics in different ways than PgTrace today (PgTrace loses stats on restart; see Limitations). pg_stat_monitor has capabilities PgTrace lacks, such as time buckets and error messages. Use pgaudit when you need an audit log.
+
+## Install from source
+
+Requirements: PostgreSQL 15-18, server development headers (for example `postgresql-server-dev-16`), `make`, a C compiler.
 
 ```bash
 make
 sudo make install
 ```
 
-### Configure
+PgTrace uses shared memory, so it must be preloaded (restart required):
 
-Pgtrace uses shared memory, so it must be loaded via `shared_preload_libraries`.
+```
+shared_preload_libraries = 'pgtrace'
+```
+
+Then, in each database:
+
+```sql
+CREATE EXTENSION pgtrace;
+```
+
+`pgtrace.max_queries` and `pgtrace.max_query_text_len` can only be set at server start.
+
+`compute_query_id` must be `auto` (default; PgTrace turns it on) or `on` for query text and `pg_stat_statements` joins. With `compute_query_id = off`, queryId is 0: PgTrace falls back to a hash of the statement text and the stored `query` is empty.
+
+### Access control
+
+All PgTrace functions and views are revoked from `PUBLIC`. Superusers can read everything; members of `pg_read_all_stats` can read the views. For a monitoring user:
+
+```sql
+GRANT pg_read_all_stats TO monitoring_role;
+```
+
+`pgtrace_reset()` is superuser only.
+
+### Upgrading
+
+- 0.3 to 0.4: install the new library, restart the server, then run `ALTER EXTENSION pgtrace UPDATE;` promptly. Between installing the new library and running the update, the old 0.3 views fail with a row-type mismatch error.
+- 0.2 installs: no upgrade script exists. `DROP EXTENSION pgtrace; CREATE EXTENSION pgtrace;`.
+- **Breaking:** `fingerprint` values changed in 0.4 (now the Postgres `queryId`); anything storing old fingerprints will not match.
+
+## Reference
+
+### `pgtrace_query_stats`
+
+| Column | Type | Meaning |
+|---|---|---|
+| `fingerprint` | bigint | Postgres `queryId` (joins `pg_stat_statements.queryid`) |
+| `calls` | bigint | Completed executions |
+| `errors` | bigint | Executions that failed (see Errors) |
+| `total_time_ms`, `avg_time_ms`, `max_time_ms` | double precision | Execution time, sub-millisecond resolution |
+| `first_seen`, `last_seen` | timestamptz | |
+| `is_new` | boolean | Set on the first execution |
+| `is_anomalous` | boolean | Last execution slower than 3x the global average of per-query averages, or scan ratio above 100 |
+| `empty_app_count` | bigint | Executions with empty `application_name` |
+| `scan_ratio` | double precision | Rows examined by scan nodes (including rows filtered out) / rows returned; parallel-aware |
+| `total_rows_returned` | bigint | |
+| `last_app_name`, `last_user`, `last_database`, `last_request_id` | text | Context of the latest execution |
+| `p95_ms`, `p99_ms` | double precision | From a ring of the latest 100 samples |
+| `query` | text | Normalized text (see below) |
+
+`pgtrace_alien_queries` shows the rows with `is_new` or `is_anomalous`, with `query` as the last column. `pgtrace_slow_queries` (`fingerprint, duration_ms, query_time, application_name, db_user, rows_processed, query`) is a ring buffer of the latest 1000 executions slower than `pgtrace.slow_query_ms`. `pgtrace_failing_queries` (`fingerprint, error_code, error_count, last_error_at, query`) has one row per (query, SQLSTATE). `pgtrace_audit_events` (`fingerprint, operation, db_user, database, rows_affected, duration_ms, event_timestamp`) is a bounded in-memory buffer of 5000 events.
+
+`pgtrace_metrics`: `queries_total`, `queries_failed`, `slow_queries`, `dropped_queries` (new queries not tracked because the table is full). `pgtrace_latency_histogram`: `bucket` (`0-5ms`, `5-10ms`, `10-50ms`, `50-100ms`, `100-500ms`, `>500ms`) and `queries`.
+
+Functions: `pgtrace_query_count()` (tracked queries), `pgtrace_reset()` (clears all stats, buffers and counters; superuser only).
+
+### Query text
+
+Stored in `pg_stat_statements` style: constants become `$1..$n`, original case kept. It is built from the parser's constant locations, so literal values are never stored. The text comes from a per-backend cache filled at parse time; prepared statements store the `PREPARE p(...) AS ...` text, as `pg_stat_statements` does.
+
+### Errors
+
+Errors and cancels (SQLSTATE 57014) raised while the executor runs are counted, including errors caught by PL/pgSQL `EXCEPTION` blocks (the client never sees these), independent of `log_min_messages`. A statement that fails on its first execution gets an entry with `calls = 0, errors = 1`. Errors at parse or plan time, and in `ExecutorStart`/`ExecutorEnd`, are not attributed.
+
+### GUCs
+
+| GUC | Default | Context | Range | Meaning |
+|---|---|---|---|---|
+| `pgtrace.enabled` | `on` | superuser | | Off stops all recording |
+| `pgtrace.slow_query_ms` | `200` | superuser | 1-60000 | Slow query threshold |
+| `pgtrace.request_id` | none | user | | Correlation id stored with each query |
+| `pgtrace.max_queries` | `5000` | postmaster | 100-100000 | Distinct queries tracked |
+| `pgtrace.max_query_text_len` | `1024` | postmaster | 64-8192 | Bytes of stored text per query, including terminator |
+
+Shared memory for query text is `2 x max_queries x max_query_text_len` bytes: about 10 MB at defaults, about 1.6 GB at both maximums. Size these accordingly.
+
+## Overhead
+
+There is no overhead measurable above noise on our test machine. On an 8-core, 14 GB shared machine (5 interleaved runs after warm-up, `pgbench -S -c 8 -j 4 -T 60`, scale 20), the median was 52,909 TPS without and 51,405 TPS with PgTrace: a median difference of 2.8%, under our 5% budget. Run-to-run spread was about 14%, so do not read 2.8% as a precise figure. Reproduce:
 
 ```bash
-echo "shared_preload_libraries = 'pgtrace'" | sudo tee -a /etc/postgresql/16/main/postgresql.conf
-sudo systemctl restart postgresql@16-main
+RUNS=5 bench/overhead.sh   # requires docker
 ```
 
-### Create the Extension
+## Tests
 
-```bash
-sudo -u postgres psql -c "CREATE EXTENSION pgtrace;"
-```
+A `pg_regress` suite plus a concurrent `pgbench` check run on PostgreSQL 15, 16, 17 and 18 in CI. Locally: `test/run.sh 16` (needs docker).
 
-### Usage
+## Limitations
 
-#### Per-Query Stats
+- Statistics are lost on restart. Persistence is planned (see [ROADMAP](docs/ROADMAP.md)).
+- No eviction: when the table is full new queries are counted in `dropped_queries`, not tracked.
+- Errors outside execution (parse, plan) are not attributed to a query.
+- `query` is empty when `compute_query_id = off`, or when the text was evicted from the per-backend cache (256 statements) for plans run without re-parsing.
+- The anomaly flag compares against a single global baseline; per-query baselines are planned.
+- The audit buffer is bounded and in memory. It is not a compliance audit log; use pgaudit for that.
+- Parallel workers are not counted separately: one call per statement.
 
-```sql
-SELECT * FROM pgtrace_query_stats;
-```
+## Project files
 
-Columns:
-
-- `fingerprint` (bigint) - 64-bit hash of normalized query
-- `calls` (bigint) - Number of executions
-- `errors` (bigint) - Number of failed executions
-- `total_time_ms` (double precision) - Total execution time
-- `avg_time_ms` (double precision) - Average execution time
-- `max_time_ms` (double precision) - Maximum execution time
-- `first_seen` (timestamptz) - First execution timestamp
-- `last_seen` (timestamptz) - Last execution timestamp
-- **`is_new` (boolean)** - First execution (potential intrusion)
-- **`is_anomalous` (boolean)** - Latency or scan anomaly detected
-- **`empty_app_count` (bigint)** - Times executed without application_name
-- **`scan_ratio` (double precision)** - Rows scanned / rows returned (efficiency)
-- **`total_rows_returned` (bigint)** - Cumulative rows returned
-- **`last_app_name` (text)** - Latest application_name seen for this fingerprint
-- **`last_user` (text)** - Latest database user for this fingerprint
-- **`last_database` (text)** - Latest database name for this fingerprint
-- **`last_request_id` (text)** - Latest request_id set via GUC
-- **`p95_ms` (double precision)** - 95th percentile latency per query
-- **`p99_ms` (double precision)** - 99th percentile latency per query
-
-#### Context Propagation (Production Grade)
-
-Set a request ID per session or request:
-
-```sql
-SET pgtrace.request_id = 'abc123';
-```
-
-Pgtrace captures:
-
-- `application_name`
-- `user`
-- `database`
-- optional `request_id`
-
-This enables service-level correlation in production environments.
-
-#### Per-Query Percentiles (Tail Latency)
-
-Query p95/p99 per fingerprint:
-
-```sql
-SELECT
-  fingerprint,
-  ROUND(p95_ms::numeric, 2) AS p95_ms,
-  ROUND(p99_ms::numeric, 2) AS p99_ms,
-  ROUND(avg_time_ms::numeric, 2) AS avg_ms
-FROM pgtrace_query_stats
-ORDER BY p99_ms DESC
-LIMIT 20;
-```
-
-#### Rows Scanned vs Returned (Optimization Gold)
-
-Pgtrace tracks `rows_scanned` vs `rows_returned` to identify optimization opportunities:
-
-```sql
-SELECT
-  fingerprint,
-  calls,
-  ROUND(scan_ratio::numeric, 2) as scan_ratio,
-  total_rows_returned,
-  ROUND(avg_time_ms::numeric, 2) as avg_ms
-FROM pgtrace_query_stats
-WHERE scan_ratio > 10
-ORDER BY scan_ratio DESC
-LIMIT 20;
-```
-
-High `scan_ratio` indicates:
-
-- **Bad index usage**: Full table scans instead of indexed lookups (ratio > 10)
-- **Inefficient filters**: WHERE clause examines many rows before filtering (ratio > 50)
-- **Sequential scans**: Table scanned sequentially when index could apply (ratio > 100)
-
-**Typical ratios:**
-
-- `1.0` = Efficient (all rows examined are returned)
-- `10.0` = 10 rows examined per row returned (consider adding index)
-- `100+` = Full table scan (major optimization target)
-
-#### Alien/Shadow Query Detection
-
-Proactive intelligence for suspicious queries:
-
-```sql
-SELECT * FROM pgtrace_alien_queries
-WHERE is_new OR is_anomalous
-ORDER BY avg_time_ms DESC;
-```
-
-Identifies:
-
-- **New fingerprints**: Never-before-seen queries (potential unauthorized access)
-- **Anomalous latency**: Queries running 3× slower than baseline
-- **Inefficient scans**: Rows scanned > 100× rows returned (full table scans)
-- **Missing app context**: Queries with empty `application_name` (suspicious)
-
-This view combines all alien indicators in one place for rapid response.
-
-### Slow Queries
-
-Capture recent worst-performing queries for actionable optimization. Stores:
-
-```sql
-SELECT * FROM pgtrace_slow_queries
-ORDER BY duration_ms DESC
-LIMIT 20;
-```
-
-Columns:
-
-- `fingerprint` (bigint) - Query identifier
-- `duration_ms` (double precision) - Execution time
-- `query_time` (timestamptz) - When query ran
-- `application_name` (text) - App that issued query
-- `db_user` (text) - Database user
-- `rows_processed` (bigint) - Rows returned/affected
-
-### Management Functions
-
-```sql
--- Get count of currently tracked queries
-SELECT pgtrace_query_count();
-
--- Clear all query stats
-SELECT pgtrace_reset();
-```
-
-### Failing Queries (Error Tracking)
-
-Identify which queries are failing and why. Tracks SQLSTATE codes for every error:
-
-```sql
-SELECT * FROM pgtrace_failing_queries
-ORDER BY error_count DESC
-LIMIT 20;
-```
-
-Columns:
-
-- `fingerprint` (bigint) - Query identifier
-- `error_code` (text) - SQLSTATE (e.g., "23505" for unique violation)
-- `error_count` (bigint) - Number of failures
-- `last_error_at` (timestamptz) - Last failure timestamp
-
-Directly answers: "Which query keeps breaking and why?"
-
-### Structured Audit Events (v0.3+)
-
-For compliance or high-control environments, Pgtrace stores structured audit events in a bounded buffer:
-
-```sql
-SELECT * FROM pgtrace_audit_events
-ORDER BY event_timestamp DESC
-LIMIT 50;
-```
-
-Columns:
-
-- `fingerprint` (bigint) - Query identifier
-- `operation` (text) - SELECT/INSERT/UPDATE/DELETE/DDL/UNKNOWN
-- `db_user` (text) - Database user executing query
-- `database` (text) - Database name
-- `rows_affected` (bigint) - Rows affected by operation
-- `duration_ms` (double precision) - Execution time
-- `event_timestamp` (timestamptz) - When event occurred
-
-### Core Metrics
-
-```sql
-SELECT * FROM pgtrace_metrics;
-```
-
-Columns:
-
-- `queries_total` (bigint)
-- `queries_failed` (bigint)
-- `slow_queries` (bigint)
-
-#### Latency Histogram
-
-```sql
-SELECT * FROM pgtrace_latency_histogram;
-```
-
-Columns:
-
-- `bucket_upper_ms` (int, NULL means >500ms)
-- `count` (bigint)
-
-### Configuration (GUCs)
-
-```sql
-SHOW pgtrace.enabled;
-SHOW pgtrace.slow_query_ms;
-SHOW pgtrace.request_id;
-```
-
-Defaults:
-
-- `pgtrace.enabled = on`
-- `pgtrace.slow_query_ms = 200`
-- `pgtrace.request_id = NULL`
-
-### Troubleshooting
-
-- **Server fails to start after enabling**: ensure the extension requests shared memory via `shmem_request_hook` (required in PostgreSQL 15+).
-- **MODULE_PATHNAME errors**: ensure `module_pathname = '$libdir/pgtrace'` is set in `pgtrace.control` and the extension is reinstalled.
-- **Missing views**: recreate the extension after SQL changes.
-
-### Development
-
-```bash
-make clean
-make
-sudo make install
-sudo systemctl restart postgresql@16-main
-```
-
-### Version History
-
-**v0.3** (Current)
-
-- Alien/Shadow Query Detection (is_new, is_anomalous flags)
-- Context Propagation (last_app_name, last_user, last_database, last_request_id)
-- Per-query percentiles (p95_ms, p99_ms)
-- Structured audit events with operation tracking
-- Scan ratio efficiency metrics
-- All SRF memory context issues resolved
-
-**v0.2**
-
-- Basic query fingerprinting and metrics
-- Latency histogram
-- Error tracking with SQLSTATE codes
-- Slow query buffer
-
-### Project Status
-
-Stable and production-ready with comprehensive query tracking. All v0.3 features verified and tested. Contributions welcome for additional features (Prometheus output, per-user/db breakdowns, real-time alerting).
-
-### Project Files
-
-This repository includes the following project files:
-
-- **License**: `LICENSE` (MIT)
-- **Contribution guide**: `CONTRIBUTING.md`
-- **Code of Conduct**: `CODE_OF_CONDUCT.md`
-- **Security policy**: `SECURITY.md`
-- **Changelog**: `CHANGELOG.md`
+[ROADMAP](docs/ROADMAP.md), [CHANGELOG](CHANGELOG.md), [CONTRIBUTING](CONTRIBUTING.md), [SECURITY](SECURITY.md), [CODE_OF_CONDUCT](CODE_OF_CONDUCT.md), [LICENSE](LICENSE) (MIT).

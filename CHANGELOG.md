@@ -2,6 +2,43 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.0] - 2026-12-14
+
+### Fixed
+
+- Global metrics LWLock was never initialized, so concurrent sessions could hang; covered by a concurrent pgbench check in CI.
+- Errors are now recorded where they happen in the executor (Run/Finish), including cancels and errors caught by PL/pgSQL `EXCEPTION` blocks, independent of `log_min_messages`. A statement failing on its first execution gets an entry (`calls = 0`, `errors = 1`).
+- SQLSTATE display was reversed.
+- Timing is sub-millisecond (was rounded to whole milliseconds).
+- Parallel workers are skipped (one call per statement).
+- `scan_ratio` is real: rows examined by scan nodes including filtered rows / rows returned, parallel-aware.
+- Baseline computation is O(1).
+- `pgtrace.enabled = off` stops all recording; `pgtrace_reset()` clears everything.
+
+### Added
+
+- Query text (`query` column on `pgtrace_query_stats`, `pgtrace_alien_queries`, `pgtrace_slow_queries`, `pgtrace_failing_queries`), pg_stat_statements style, without literal values.
+- GUCs `pgtrace.max_queries` (default 5000) and `pgtrace.max_query_text_len` (default 1024).
+- `dropped_queries` on `pgtrace_metrics`: new queries not tracked because the table is full.
+- Upgrade script `pgtrace--0.3--0.4.sql`.
+- pg_regress suite and concurrency check; CI matrix PostgreSQL 15-18.
+- Docker quickstart (`docker compose up`) and overhead benchmark (`bench/overhead.sh`).
+- `docs/ROADMAP.md`, `META.json` for PGXN.
+
+### Changed
+
+- Query identity is the Postgres `queryId`; with `compute_query_id = off` a fallback hash is used and text is empty.
+
+### Breaking
+
+- `fingerprint` values now equal the Postgres `queryId` (joinable with `pg_stat_statements.queryid`) and differ from earlier versions.
+- Views and functions are no longer visible to `PUBLIC` (see Security).
+
+### Security
+
+- All functions and views are revoked from `PUBLIC`; `pg_read_all_stats` members can read the views; `pgtrace_reset()` is superuser only.
+- Literal values from SQL are never stored.
+
 ## [0.3.0] - 2026-02-09
 
 ### Added
@@ -58,7 +95,6 @@ All notable changes to this project will be documented in this file.
 
 - FNV-1a 64-bit hash algorithm
 - Fixed-size circular buffer for slow queries
-- All shared memory structures protected by LWLock
 - All shared memory structures protected by LWLock
 
 ## [0.1.0] - 2026-01-XX
