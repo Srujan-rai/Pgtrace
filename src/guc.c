@@ -8,6 +8,7 @@ char *pgtrace_request_id = NULL;
 int pgtrace_max_queries = 5000;
 int pgtrace_max_query_text_len = 1024;
 int pgtrace_max_known_queries = 50000;
+bool pgtrace_save = true;
 
 void pgtrace_init_guc(void)
 {
@@ -76,6 +77,16 @@ void pgtrace_init_guc(void)
         1000,
         1000000,
         PGC_POSTMASTER,
+        0,
+        NULL, NULL, NULL);
+
+    DefineCustomBoolVariable(
+        "pgtrace.save",
+        "Save query stats and known queries across server restarts",
+        NULL,
+        &pgtrace_save,
+        true,
+        PGC_SIGHUP,
         0,
         NULL, NULL, NULL);
 

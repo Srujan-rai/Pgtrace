@@ -41,3 +41,60 @@ if [ "$CNT" != "t" ]; then
     exit 1
 fi
 dropdb -U postgres pgtrace_conc
+
+# Persistence: a clean restart keeps stats and the known set.
+LOG=$(pg_lsclusters -h | awk -v v="$PGVER" -v c="$CLUSTER" '$1 == v && $2 == c { print $7; exit }')
+DATADIR=$(psql -U postgres -Atc 'SHOW data_directory')
+psql -U postgres -qc 'CREATE EXTENSION IF NOT EXISTS pgtrace'
+psql -U postgres -qc 'SELECT 777 AS persist_marker' >/dev/null
+pg_ctlcluster "$PGVER" "$CLUSTER" restart
+N=$(psql -U postgres -Atc "SELECT count(*) FROM pgtrace_query_stats WHERE query LIKE '%AS persist_marker%'")
+if [ "$N" != "1" ]; then
+    echo "ci.sh: marker query not in pgtrace_query_stats after restart ($N rows)" >&2
+    exit 1
+fi
+psql -U postgres -qc 'SELECT 777 AS persist_marker' >/dev/null
+NEW=$(psql -U postgres -Atc "SELECT is_new FROM pgtrace_query_stats WHERE query LIKE '%AS persist_marker%'")
+if [ "$NEW" != "f" ]; then
+    echo "ci.sh: marker query is_new = '$NEW' after restart, want f" >&2
+    exit 1
+fi
+
+# A garbage dump file must not stop the server: LOG, ignore it, start empty.
+pg_ctlcluster "$PGVER" "$CLUSTER" stop
+head -c 4096 /dev/urandom > "$DATADIR/pg_stat/pgtrace.stat"
+chown postgres:postgres "$DATADIR/pg_stat/pgtrace.stat"
+LOGLINES=$(wc -l < "$LOG")
+pg_ctlcluster "$PGVER" "$CLUSTER" start
+CNT=$(psql -U postgres -Atc 'SELECT pgtrace_query_count() >= 0')
+if [ "$CNT" != "t" ]; then
+    echo "ci.sh: server not usable after garbage dump file" >&2
+    exit 1
+fi
+N=$(psql -U postgres -Atc "SELECT count(*) FROM pgtrace_query_stats WHERE query LIKE '%AS persist_marker%'")
+if [ "$N" != "0" ]; then
+    echo "ci.sh: stats not empty after garbage dump file ($N marker rows)" >&2
+    exit 1
+fi
+if ! tail -n +"$((LOGLINES + 1))" "$LOG" | grep 'pgtrace' | grep -q 'ignoring'; then
+    echo "ci.sh: no 'pgtrace ... ignoring' LOG line for garbage dump file" >&2
+    tail -n 50 "$LOG" >&2
+    exit 1
+fi
+
+# A truncated dump file (valid header, checksum cut off) is ignored the same way.
+pg_ctlcluster "$PGVER" "$CLUSTER" stop
+SIZE=$(wc -c < "$DATADIR/pg_stat/pgtrace.stat")
+truncate -s $((SIZE - 4)) "$DATADIR/pg_stat/pgtrace.stat"
+LOGLINES=$(wc -l < "$LOG")
+pg_ctlcluster "$PGVER" "$CLUSTER" start
+CNT=$(psql -U postgres -Atc 'SELECT pgtrace_query_count() = 0')
+if [ "$CNT" != "t" ]; then
+    echo "ci.sh: stats not empty after truncated dump file" >&2
+    exit 1
+fi
+if ! tail -n +"$((LOGLINES + 1))" "$LOG" | grep 'pgtrace' | grep -q 'ignoring'; then
+    echo "ci.sh: no 'pgtrace ... ignoring' LOG line for truncated dump file" >&2
+    tail -n 50 "$LOG" >&2
+    exit 1
+fi

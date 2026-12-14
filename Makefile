@@ -10,6 +10,7 @@ OBJS = \
     src/fingerprint.o \
     src/query_hash.o \
     src/known.o \
+    src/persist.o \
     src/slow_query.o \
     src/error_track.o \
     src/audit.o \

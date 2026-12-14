@@ -74,3 +74,5 @@ uint64 pgtrace_hash_dropped(void);
 uint64 pgtrace_hash_evicted(void);
 void pgtrace_hash_reset(void);
 double pgtrace_hash_get_baseline_latency(void);
+uint32 pgtrace_hash_snapshot(QueryStats *out, char *texts, uint32 max);
+bool pgtrace_hash_insert_loaded(const QueryStats *e, const char *text, int text_len);

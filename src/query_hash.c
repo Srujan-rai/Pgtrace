@@ -574,3 +574,93 @@ pgtrace_hash_evicted(void)
 
     return n;
 }
+
+/*
+ * Copies up to max valid entries into out and their texts into texts (max slots of
+ * pgtrace_max_query_text_len bytes each, NUL-terminated), under the shared lock.
+ * Returns the number copied. For the dump file: the caller does its I/O after this
+ * returns, never under the lock.
+ */
+uint32
+pgtrace_hash_snapshot(QueryStats *out, char *texts, uint32 max)
+{
+    LWLock *lock;
+    uint32 n = 0;
+    uint32 i;
+
+    if (!pgtrace_query_hash)
+        return 0;
+
+    lock = hash_lock();
+    LWLockAcquire(lock, LW_SHARED);
+    for (i = 0; i < hash_table_size && n < max; i++)
+    {
+        if (!hash_entries[i].valid)
+            continue;
+        memcpy(&out[n], &hash_entries[i], sizeof(QueryStats));
+        strlcpy(texts + (Size)n * (Size)pgtrace_max_query_text_len,
+                pgtrace_hash_entry_text(i), (Size)pgtrace_max_query_text_len);
+        n++;
+    }
+    LWLockRelease(lock);
+
+    return n;
+}
+
+/*
+ * Inserts an entry read from the dump file (startup only). text_len must already fit
+ * the slot (< pgtrace_max_query_text_len). Returns false, inserting nothing, when the
+ * table already holds pgtrace_max_queries entries or the fingerprint is present.
+ * Adds the entry's average to the baseline; collisions/dropped/evicted are not
+ * touched (they describe the running table, not the loaded one).
+ */
+bool
+pgtrace_hash_insert_loaded(const QueryStats *e, const char *text, int text_len)
+{
+    LWLock *lock;
+    uint32 bucket;
+    uint32 slot;
+    uint32 i;
+    bool ok = false;
+
+    if (!pgtrace_query_hash || e->fingerprint == 0 ||
+        text_len < 0 || text_len >= pgtrace_max_query_text_len)
+        return false;
+
+    bucket = hash_bucket(e->fingerprint);
+    lock = hash_lock();
+    LWLockAcquire(lock, LW_EXCLUSIVE);
+    if (pgtrace_query_hash->num_entries < (uint64)pgtrace_max_queries &&
+        !find_entry(e->fingerprint, &slot))
+    {
+        for (i = 0; i < hash_table_size; i++)
+        {
+            QueryStats *entry = &hash_entries[(bucket + i) % hash_table_size];
+            char *dst;
+
+            if (entry->valid)
+                continue;
+
+            memcpy(entry, e, sizeof(QueryStats));
+            entry->valid = true;
+            entry->sum_avg_contrib = 0.0;
+            if (entry->calls > 0)
+            {
+                entry->sum_avg_contrib = entry->total_time_ms / entry->calls;
+                pgtrace_query_hash->baseline_sum += entry->sum_avg_contrib;
+                pgtrace_query_hash->baseline_count++;
+            }
+            pgtrace_query_hash->num_entries++;
+
+            dst = (char *)pgtrace_hash_entry_text((bucket + i) % hash_table_size);
+            if (text_len > 0)
+                memcpy(dst, text, text_len);
+            dst[text_len] = '\0';
+            ok = true;
+            break;
+        }
+    }
+    LWLockRelease(lock);
+
+    return ok;
+}

@@ -2,6 +2,8 @@
 #include "pgtrace.h"
 #include "storage/shmem.h"
 #include "storage/lwlock.h"
+#include "storage/ipc.h"
+#include "miscadmin.h"
 
 PgTraceMetrics *pgtrace_metrics = NULL;
 
@@ -24,6 +26,7 @@ void pgtrace_shmem_request(void)
 void pgtrace_shmem_startup(void)
 {
     bool found;
+    bool fresh;
 
     LWLockAcquire(AddinShmemInitLock, LW_EXCLUSIVE);
 
@@ -45,6 +48,9 @@ void pgtrace_shmem_startup(void)
 
     LWLockRelease(AddinShmemInitLock);
 
+    /* All pgtrace structures live in one segment and are created together. */
+    fresh = !found;
+
     pgtrace_hash_startup();
 
     pgtrace_known_startup();
@@ -54,4 +60,17 @@ void pgtrace_shmem_startup(void)
     pgtrace_error_startup();
 
     pgtrace_audit_startup();
+
+    /*
+     * Only the postmaster saves and loads. This runs at start and again after a
+     * crash reinitialisation; shmem_exit() clears on_shmem_exit callbacks before
+     * the reinitialisation, so the callback is registered once per segment. A crash
+     * exits with a nonzero code, so the callback writes nothing then.
+     */
+    if (!IsUnderPostmaster)
+    {
+        on_shmem_exit(pgtrace_persist_shmem_exit, (Datum)0);
+        if (fresh)
+            pgtrace_persist_load();
+    }
 }
