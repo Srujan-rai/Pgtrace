@@ -18,7 +18,7 @@ PGPASSWORD=pgtrace psql -h 127.0.0.1 -U postgres
 -- Slowest queries by total time, with p99 and normalized text
 SELECT fingerprint, calls, round(avg_time_ms::numeric, 3) AS avg_ms,
        round(p99_ms::numeric, 3) AS p99_ms, query
-FROM pgtrace_query_stats LIMIT 5;
+FROM pgtrace_query_stats ORDER BY total_time_ms DESC LIMIT 5;
 
 -- Queries never seen before, or running anomalously
 SELECT fingerprint, is_new, is_anomalous, query FROM pgtrace_alien_queries;
@@ -36,18 +36,20 @@ PgTrace complements `pg_stat_statements`, it does not replace it (see Limitation
 
 ## Comparison
 
-Checked against each project's documentation (pg_stat_statements: PostgreSQL docs; pg_stat_monitor: Percona reference; pgaudit: project README).
+Sources: pg_stat_statements from the PostgreSQL documentation page; pgaudit from its project README; pg_stat_monitor from the first part of the Percona reference page only. A "—" means not confirmed from the documentation at the time of writing.
 
 | | PgTrace | pg_stat_statements | pg_stat_monitor | pgaudit |
 |---|---|---|---|---|
 | Query text | yes (normalized, constants removed) | yes (normalized) | yes | yes (in server log) |
 | Per-query latency percentiles | p95/p99 (last 100 samples per query) | no (min/max/mean/stddev) | histogram (`resp_calls`), no percentile columns | no |
 | Per-query error codes | yes (SQLSTATE) | no (only successful executions counted) | yes (`elevel`, `sqlcode`, `message`) | no (errors go through the normal server log) |
-| New / anomalous query flags | yes | no | no | no |
-| Request correlation | `pgtrace.request_id` | no | no (`client_ip`, `application_name` only) | no |
+| New / anomalous query flags | yes | no | —¹ | no |
+| Request correlation | `pgtrace.request_id` | no | —¹ (has `client_ip`, `application_name`) | no |
 | Durable audit log | **no** | no | no | log-based, documented as best-effort and not transactional |
 
-Notes: pg_stat_monitor and pg_stat_statements persist their statistics in different ways than PgTrace today (PgTrace loses stats on restart; see Limitations). pg_stat_monitor has capabilities PgTrace lacks, such as time buckets and error messages. Use pgaudit when you need an audit log.
+¹ Not confirmed from the pg_stat_monitor docs at the time of writing.
+
+Statistics persistence: pg_stat_statements keeps its stats across clean restarts (`pg_stat_statements.save`); PgTrace does not yet. pg_stat_monitor has features PgTrace lacks (it exposes error messages, for example). Use pgaudit when you need an audit log.
 
 ## Install from source
 
@@ -141,7 +143,7 @@ Shared memory for query text is `2 x max_queries x max_query_text_len` bytes: ab
 There is no overhead measurable above noise on our test machine. On an 8-core, 14 GB shared machine (5 interleaved runs after warm-up, `pgbench -S -c 8 -j 4 -T 60`, scale 20), the median was 52,909 TPS without and 51,405 TPS with PgTrace: a median difference of 2.8%, under our 5% budget. Run-to-run spread was about 14%, so do not read 2.8% as a precise figure. Reproduce:
 
 ```bash
-RUNS=5 bench/overhead.sh   # requires docker
+RUNS=5 bench/overhead.sh   # requires docker; RUNS=5 matches the measurement above (script default is 3)
 ```
 
 ## Tests
