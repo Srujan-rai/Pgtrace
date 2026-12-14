@@ -1,0 +1,66 @@
+-- A full table evicts the least-used entries instead of dropping new queries.
+-- Fillers "SELECT 1, ..., 1 FROM ev_tJ" (1..20 items x 20 tables) each have their own
+-- queryId and a short text, so the statement can be rebuilt from its stored text.
+\set ECHO none
+SELECT pgtrace_reset();
+ pgtrace_reset 
+---------------
+ 
+(1 row)
+
+-- Warm up every statement used after the fill (twice, so calls >= 2): those entries
+-- outlive the calls = 1 fillers, so the checks below cause no evictions themselves.
+\set ECHO none
+SELECT pgtrace_query_count() <= 200 AS count_ok, evicted_queries > 0 AS evicted_ok, dropped_queries = 0 AS dropped_ok FROM pgtrace_metrics;
+ count_ok | evicted_ok | dropped_ok 
+----------+------------+------------
+ t        | t          | t
+(1 row)
+
+SELECT calls FROM pgtrace_query_stats WHERE query LIKE '%hot_query%' AND query NOT LIKE '%pgtrace_query_stats%';
+ calls 
+-------
+    50
+(1 row)
+
+SELECT (SELECT count(*) FROM pgtrace_query_stats) = pgtrace_query_count() AS consistent;
+ consistent 
+------------
+ t
+(1 row)
+
+-- Every surviving entry is still findable after backward-shift deletions: running all
+-- surviving fillers again creates no entry and evicts nothing.
+SELECT evicted_queries AS ev0, pgtrace_query_count() AS c0 FROM pgtrace_metrics \gset
+\set ECHO none
+SELECT evicted_queries = :ev0 AS no_new_evictions, pgtrace_query_count() = :c0 AS count_same FROM pgtrace_metrics;
+ no_new_evictions | count_same 
+------------------+------------
+ t                | t
+(1 row)
+
+SELECT count(*) > 0 AS has_fillers, count(*) FILTER (WHERE calls < 2) = 0 AS all_found FROM pgtrace_query_stats WHERE query ~ '^SELECT \$1(, \$[0-9]+)* FROM ev_t[0-9]+$';
+ has_fillers | all_found 
+-------------+-----------
+ t           | t
+(1 row)
+
+-- The first filler was evicted; running it again recreates it, not new (still known).
+SELECT count(*) AS present FROM pgtrace_query_stats WHERE query = 'SELECT $1 FROM ev_t1';
+ present 
+---------
+       0
+(1 row)
+
+SELECT 1 FROM ev_t1;
+ ?column? 
+----------
+(0 rows)
+
+SELECT is_new, calls FROM pgtrace_query_stats WHERE query = 'SELECT $1 FROM ev_t1';
+ is_new | calls 
+--------+-------
+ f      |     1
+(1 row)
+
+\set ECHO none

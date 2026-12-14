@@ -105,8 +105,8 @@ find_entry(uint64 fingerprint, uint32 *slot)
         uint32 idx = (bucket + i) % hash_table_size;
         QueryStats *entry = &hash_entries[idx];
 
-        /* Safe to stop here only because entries are never individually invalidated;
-         * only pgtrace_hash_reset() clears the table, so probe chains have no gaps. */
+        /* Safe to stop here: eviction uses backward-shift deletion, so a probe chain
+         * never has a gap between an entry's home bucket and its slot. */
         if (!entry->valid)
             return NULL;
 
@@ -121,12 +121,132 @@ find_entry(uint64 fingerprint, uint32 *slot)
 }
 
 /*
- * Returns NULL (and counts a drop) when the fingerprint is new but the table already
- * holds pgtrace_max_queries entries. The table has twice that many slots, so a probe
- * for a missing key always ends at an invalid slot.
+ * Removes the entry in slot hole (caller holds the hash lock exclusively) with
+ * backward-shift deletion: later entries of the same probe run move back into the
+ * hole, together with their text slot, so find_entry may keep stopping at the first
+ * invalid slot. Index arithmetic wraps modulo hash_table_size.
+ */
+static void
+delete_entry_locked(uint32 hole)
+{
+    QueryStats *victim = &hash_entries[hole];
+    uint32 j = hole;
+
+    if (victim->calls > 0)
+    {
+        pgtrace_query_hash->baseline_sum -= victim->sum_avg_contrib;
+        pgtrace_query_hash->baseline_count--;
+        if (pgtrace_query_hash->baseline_count == 0)
+            pgtrace_query_hash->baseline_sum = 0.0;
+    }
+    pgtrace_query_hash->num_entries--;
+
+    for (;;)
+    {
+        QueryStats *e;
+        uint32 home;
+        bool home_in_range;
+
+        j = (j + 1) % hash_table_size;
+        e = &hash_entries[j];
+        if (!e->valid)
+            break;
+
+        /* e may fill the hole unless its home bucket lies cyclically in (hole, j]. */
+        home = hash_bucket(e->fingerprint);
+        if (hole < j)
+            home_in_range = (home > hole && home <= j);
+        else
+            home_in_range = (home > hole || home <= j);
+        if (home_in_range)
+            continue;
+
+        memcpy(&hash_entries[hole], e, sizeof(QueryStats));
+        {
+            const char *src = pgtrace_hash_entry_text(j);
+
+            memcpy((char *)pgtrace_hash_entry_text(hole), src, strlen(src) + 1);
+        }
+        hole = j;
+    }
+
+    memset(&hash_entries[hole], 0, sizeof(QueryStats));
+}
+
+typedef struct EvictCandidate
+{
+    uint64 fingerprint;
+    uint64 calls;
+    TimestampTz last_seen;
+} EvictCandidate;
+
+static int
+evict_cmp(const void *a, const void *b)
+{
+    const EvictCandidate *x = (const EvictCandidate *)a;
+    const EvictCandidate *y = (const EvictCandidate *)b;
+
+    if (x->calls != y->calls)
+        return x->calls < y->calls ? -1 : 1;
+    if (x->last_seen != y->last_seen)
+        return x->last_seen < y->last_seen ? -1 : 1;
+    return 0;
+}
+
+/*
+ * Evicts the max(1, max_queries / 20) entries with the fewest calls (ties: oldest
+ * last_seen). Caller holds the hash lock exclusively. Allocates (normal path only,
+ * never the error path). Victims are picked by fingerprint because each deletion
+ * may move other entries.
+ */
+static void
+evict_entries_locked(void)
+{
+    EvictCandidate *cands;
+    uint32 n = 0;
+    uint32 nvict;
+    uint32 i;
+
+    cands = palloc(sizeof(EvictCandidate) * (Size)pgtrace_query_hash->num_entries);
+    for (i = 0; i < hash_table_size && n < pgtrace_query_hash->num_entries; i++)
+    {
+        QueryStats *e = &hash_entries[i];
+
+        if (!e->valid)
+            continue;
+        cands[n].fingerprint = e->fingerprint;
+        cands[n].calls = e->calls;
+        cands[n].last_seen = e->last_seen;
+        n++;
+    }
+
+    qsort(cands, n, sizeof(EvictCandidate), evict_cmp);
+
+    nvict = Min(n, (uint32)Max(1, pgtrace_max_queries / 20));
+    for (i = 0; i < nvict; i++)
+    {
+        uint32 slot;
+
+        if (find_entry(cands[i].fingerprint, &slot))
+        {
+            delete_entry_locked(slot);
+            pgtrace_query_hash->evicted++;
+        }
+    }
+
+    pfree(cands);
+}
+
+/*
+ * Returns the entry for fingerprint, creating it when absent. When the table already
+ * holds pgtrace_max_queries entries, a new fingerprint evicts least-used entries if
+ * allow_evict (normal path), else counts a drop and returns NULL (error path: no
+ * palloc). The table has twice max_queries slots, so a probe for a missing key always
+ * ends at an invalid slot.
  */
 static QueryStats *
-find_or_create_entry(uint64 fingerprint, const char *norm_text, int text_len)
+find_or_create_entry(uint64 fingerprint, const char *norm_text, int text_len,
+                     bool allow_evict)
 {
     uint32 bucket = hash_bucket(fingerprint);
     uint32 i;
@@ -142,8 +262,26 @@ find_or_create_entry(uint64 fingerprint, const char *norm_text, int text_len)
 
             if (pgtrace_query_hash->num_entries >= (uint64)pgtrace_max_queries)
             {
-                pgtrace_query_hash->dropped++;
-                return NULL;
+                if (!allow_evict)
+                {
+                    pgtrace_query_hash->dropped++;
+                    return NULL;
+                }
+                /* Deletions shift entries, so probe again from the home bucket; the
+                 * fingerprint is absent, so the first invalid slot is free. */
+                evict_entries_locked();
+                for (i = 0; i < hash_table_size; i++)
+                {
+                    idx = (bucket + i) % hash_table_size;
+                    if (!hash_entries[idx].valid)
+                        break;
+                }
+                if (i == hash_table_size)
+                {
+                    pgtrace_query_hash->dropped++;
+                    return NULL;
+                }
+                entry = &hash_entries[idx];
             }
 
             memset(entry, 0, sizeof(QueryStats));
@@ -206,7 +344,7 @@ void pgtrace_hash_record(uint64 fingerprint, const char *norm_text, double durat
     /* O(1): maintained incrementally below; excludes this call's contribution. */
     baseline_latency = pgtrace_hash_get_baseline_latency_locked();
 
-    entry = find_or_create_entry(fingerprint, norm_text, text_len);
+    entry = find_or_create_entry(fingerprint, norm_text, text_len, true);
     if (entry)
     {
         double new_avg;
@@ -293,7 +431,7 @@ pgtrace_hash_record_error(uint64 fingerprint, const char *norm_text, bool is_new
 
     lock = hash_lock();
     LWLockAcquire(lock, LW_EXCLUSIVE);
-    entry = find_or_create_entry(fingerprint, norm_text, text_len);
+    entry = find_or_create_entry(fingerprint, norm_text, text_len, false);
     if (entry)
     {
         entry->errors++;

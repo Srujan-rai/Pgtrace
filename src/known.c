@@ -102,7 +102,7 @@ pgtrace_known_note(uint64 fingerprint)
     bool present;
     uint32 bucket;
     uint32 i;
-    TimestampTz now = GetCurrentTimestamp();
+    TimestampTz now;
 
     if (!pgtrace_known || fingerprint == 0)
         return false;
@@ -125,6 +125,8 @@ pgtrace_known_note(uint64 fingerprint)
     }
     LWLockRelease(lock);
 
+    /* Read the clock only when inserting, and outside the lock. */
+    now = GetCurrentTimestamp();
     LWLockAcquire(lock, LW_EXCLUSIVE);
     present = known_insert_locked(fingerprint, now, &added);
     if (!present)

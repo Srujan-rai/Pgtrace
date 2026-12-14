@@ -5,9 +5,10 @@ SELECT pgtrace_reset();
 SELECT 'SELECT ' || repeat('1, ', g - 1) || '1' FROM generate_series(1, 300) g \gexec
 \o
 \set ECHO all
-SELECT dropped_queries > 0 AS ok FROM pgtrace_metrics;
+-- A full table evicts on the normal path; nothing is dropped.
+SELECT evicted_queries > 0 AS evicted, dropped_queries = 0 AS none_dropped FROM pgtrace_metrics;
 SELECT pgtrace_query_count() <= 200 AS ok;
 SELECT pgtrace_reset();
 SELECT 1 AS probe_post_reset;
 SELECT calls FROM pgtrace_query_stats WHERE query ILIKE '%probe_post_reset%';
-SELECT dropped_queries FROM pgtrace_metrics;
+SELECT dropped_queries, evicted_queries FROM pgtrace_metrics;

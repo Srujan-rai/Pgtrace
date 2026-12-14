@@ -27,6 +27,7 @@ SELECT (SELECT count(*) FROM pgtrace_slow_queries) = 0 AS slow_empty,
        (SELECT queries_failed FROM pgtrace_metrics) = 0 AS failed_reset,
        (SELECT slow_queries FROM pgtrace_metrics) = 0 AS slow_reset,
        (SELECT dropped_queries FROM pgtrace_metrics) = 0 AS dropped_reset,
+       (SELECT evicted_queries FROM pgtrace_metrics) = 0 AS evicted_reset,
        (SELECT sum(queries) FROM pgtrace_latency_histogram) <= 1 AS latency_reset,
        (SELECT count(*) FROM pgtrace_query_stats) <= 2 AS stats_reset;
 DROP TABLE e2;

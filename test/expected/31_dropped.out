@@ -6,10 +6,11 @@ SELECT pgtrace_reset();
 
 -- 300 structurally distinct statements (1..300 select-list items) against 200 slots.
 \set ECHO none
-SELECT dropped_queries > 0 AS ok FROM pgtrace_metrics;
- ok 
-----
- t
+-- A full table evicts on the normal path; nothing is dropped.
+SELECT evicted_queries > 0 AS evicted, dropped_queries = 0 AS none_dropped FROM pgtrace_metrics;
+ evicted | none_dropped 
+---------+--------------
+ t       | t
 (1 row)
 
 SELECT pgtrace_query_count() <= 200 AS ok;
@@ -36,9 +37,9 @@ SELECT calls FROM pgtrace_query_stats WHERE query ILIKE '%probe_post_reset%';
      1
 (1 row)
 
-SELECT dropped_queries FROM pgtrace_metrics;
- dropped_queries 
------------------
-               0
+SELECT dropped_queries, evicted_queries FROM pgtrace_metrics;
+ dropped_queries | evicted_queries 
+-----------------+-----------------
+               0 |               0
 (1 row)
 
