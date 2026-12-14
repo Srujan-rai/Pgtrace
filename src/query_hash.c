@@ -205,6 +205,19 @@ void pgtrace_hash_record(uint64 fingerprint, const char *norm_text, double durat
     entry = find_or_create_entry(fingerprint, norm_text, text_len);
     if (entry)
     {
+        /* Fill in text left empty at creation (cache eviction, or first executed by
+         * a backend that never parsed it). text_len was clipped before locking. */
+        if (text_len > 0)
+        {
+            char *text = (char *)pgtrace_hash_entry_text((uint32)(entry - hash_entries));
+
+            if (text[0] == '\0')
+            {
+                memcpy(text, norm_text, text_len);
+                text[text_len] = '\0';
+            }
+        }
+
         is_first_call = (entry->calls == 0);
 
         entry->calls++;

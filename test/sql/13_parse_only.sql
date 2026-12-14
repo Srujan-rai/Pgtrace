@@ -17,6 +17,14 @@ FROM pgtrace_query_stats WHERE query ~ 'probe_pp299,';
 -- pp7's text was evicted from the bounded cache: still recorded, text empty.
 EXECUTE pp7;
 SELECT calls FROM pgtrace_query_stats WHERE query = '';
+-- Re-parsing the same statement shape (same queryId) fills in the empty text on
+-- the next execution.
+\set ECHO none
+SELECT format('PREPARE pp7again AS SELECT 0 AS probe_pp7, %s',
+              array_to_string(array_fill(1, ARRAY[7]), ' + ')) \gexec
+\set ECHO all
+EXECUTE pp7again;
+SELECT calls, query FROM pgtrace_query_stats WHERE query ~ 'probe_pp7,';
 DEALLOCATE ALL;
 -- A plan prepared before pgtrace_reset() still gets its text when executed after it.
 PREPARE before_reset AS SELECT 1::int2 + 2::int2 AS probe_br;

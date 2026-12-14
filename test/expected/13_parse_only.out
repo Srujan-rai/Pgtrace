@@ -48,6 +48,21 @@ SELECT calls FROM pgtrace_query_stats WHERE query = '';
      1
 (1 row)
 
+-- Re-parsing the same statement shape (same queryId) fills in the empty text on
+-- the next execution.
+\set ECHO none
+EXECUTE pp7again;
+ probe_pp7 | ?column? 
+-----------+----------
+         0 |        7
+(1 row)
+
+SELECT calls, query FROM pgtrace_query_stats WHERE query ~ 'probe_pp7,';
+ calls |                                    query                                     
+-------+------------------------------------------------------------------------------
+     2 | PREPARE pp7again AS SELECT $1 AS probe_pp7, $2 + $3 + $4 + $5 + $6 + $7 + $8
+(1 row)
+
 DEALLOCATE ALL;
 -- A plan prepared before pgtrace_reset() still gets its text when executed after it.
 PREPARE before_reset AS SELECT 1::int2 + 2::int2 AS probe_br;

@@ -6,6 +6,7 @@
 #include <catalog/pg_authid.h>
 #include <commands/dbcommands.h>
 #include <nodes/parsenodes.h>
+#include <access/parallel.h>
 #include <parser/analyze.h>
 #include <mb/pg_wchar.h>
 #include <utils/hsearch.h>
@@ -167,7 +168,7 @@ pgtrace_post_parse_analyze(ParseState *pstate, Query *query, JumbleState *jstate
         prev_post_parse_analyze(pstate, query, jstate);
 
     query_id = (uint64)query->queryId;
-    if (!pgtrace_query_hash || !jstate || query_id == 0 ||
+    if (IsParallelWorker() || !pgtrace_query_hash || !jstate || query_id == 0 ||
         query->commandType == CMD_UTILITY || !pstate->p_sourcetext)
         return;
 
@@ -187,9 +188,23 @@ pgtrace_post_parse_analyze(ParseState *pstate, Query *query, JumbleState *jstate
     pfree(text);
 }
 
+/*
+ * Parallel workers run the leader's plan (same queryId) without parse analysis.
+ * Like pg_stat_statements, record nothing in them: the leader's ExecutorEnd
+ * accounts for the whole statement once.
+ */
 static void
 pgtrace_ExecutorStart(QueryDesc *queryDesc, int eflags)
 {
+    if (IsParallelWorker())
+    {
+        if (prev_ExecutorStart)
+            prev_ExecutorStart(queryDesc, eflags);
+        else
+            standard_ExecutorStart(queryDesc, eflags);
+        return;
+    }
+
     if (executor_depth < PGTRACE_MAX_EXECUTOR_DEPTH)
     {
         start_times[executor_depth] = GetCurrentTimestamp();
@@ -220,6 +235,15 @@ pgtrace_ExecutorEnd(QueryDesc *queryDesc)
     PlanState *plan_state;
     TimestampTz start;
     uint64 fp;
+
+    if (IsParallelWorker())
+    {
+        if (prev_ExecutorEnd)
+            prev_ExecutorEnd(queryDesc);
+        else
+            standard_ExecutorEnd(queryDesc);
+        return;
+    }
 
     executor_depth--;
 
