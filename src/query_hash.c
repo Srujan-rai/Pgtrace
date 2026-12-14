@@ -185,7 +185,8 @@ clipped_text_len(const char *text)
 
 void pgtrace_hash_record(uint64 fingerprint, const char *norm_text, double duration_ms,
                          const char *app_name, const char *user_name, const char *db_name,
-                         const char *req_id, uint64 rows_scanned, uint64 rows_returned)
+                         const char *req_id, uint64 rows_scanned, uint64 rows_returned,
+                         bool is_new)
 {
     QueryStats *entry;
     double baseline_latency = 0.0;
@@ -238,7 +239,7 @@ void pgtrace_hash_record(uint64 fingerprint, const char *norm_text, double durat
         if (duration_ms > entry->max_time_ms)
             entry->max_time_ms = duration_ms;
 
-        entry->is_new = is_first_call;
+        entry->is_new = is_new;
 
         if (app_name == NULL || app_name[0] == '\0')
             entry->empty_app_count++;
@@ -369,6 +370,7 @@ void pgtrace_hash_reset(void)
     pgtrace_query_hash->num_entries = 0;
     pgtrace_query_hash->collisions = 0;
     pgtrace_query_hash->dropped = 0;
+    pgtrace_query_hash->evicted = 0;
     pgtrace_query_hash->baseline_sum = 0.0;
     pgtrace_query_hash->baseline_count = 0;
     LWLockRelease(lock);
@@ -411,6 +413,23 @@ pgtrace_hash_dropped(void)
     lock = hash_lock();
     LWLockAcquire(lock, LW_SHARED);
     n = pgtrace_query_hash->dropped;
+    LWLockRelease(lock);
+
+    return n;
+}
+
+uint64
+pgtrace_hash_evicted(void)
+{
+    uint64 n;
+    LWLock *lock;
+
+    if (!pgtrace_query_hash)
+        return 0;
+
+    lock = hash_lock();
+    LWLockAcquire(lock, LW_SHARED);
+    n = pgtrace_query_hash->evicted;
     LWLockRelease(lock);
 
     return n;

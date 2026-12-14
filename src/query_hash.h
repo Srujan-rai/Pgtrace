@@ -50,6 +50,7 @@ typedef struct PgTraceQueryHash
     uint64 num_entries;
     uint64 collisions;
     uint64 dropped;         /* inserts refused because the table was full */
+    uint64 evicted;         /* entries evicted to make room (0 until eviction exists) */
     double baseline_sum;    /* sum of entries' sum_avg_contrib */
     uint64 baseline_count;  /* number of entries contributing to baseline_sum */
 } PgTraceQueryHash;
@@ -61,7 +62,8 @@ void pgtrace_hash_request_shmem(void);
 void pgtrace_hash_startup(void);
 void pgtrace_hash_record(uint64 fingerprint, const char *norm_text, double duration_ms,
                          const char *app_name, const char *user_name, const char *db_name,
-                         const char *req_id, uint64 rows_scanned, uint64 rows_returned);
+                         const char *req_id, uint64 rows_scanned, uint64 rows_returned,
+                         bool is_new);
 void pgtrace_hash_record_error(uint64 fingerprint, const char *norm_text);
 uint32 pgtrace_hash_table_size(void);
 QueryStats *pgtrace_hash_entry(uint32 slot);
@@ -69,5 +71,6 @@ const char *pgtrace_hash_entry_text(uint32 slot);
 bool pgtrace_hash_lookup_text(uint64 fingerprint, char *buf, Size buflen);
 uint64 pgtrace_hash_count(void);
 uint64 pgtrace_hash_dropped(void);
+uint64 pgtrace_hash_evicted(void);
 void pgtrace_hash_reset(void);
 double pgtrace_hash_get_baseline_latency(void);

@@ -7,6 +7,7 @@ int pgtrace_slow_query_ms = 200;
 char *pgtrace_request_id = NULL;
 int pgtrace_max_queries = 5000;
 int pgtrace_max_query_text_len = 1024;
+int pgtrace_max_known_queries = 50000;
 
 void pgtrace_init_guc(void)
 {
@@ -62,6 +63,18 @@ void pgtrace_init_guc(void)
         1024,
         64,
         8192,
+        PGC_POSTMASTER,
+        0,
+        NULL, NULL, NULL);
+
+    DefineCustomIntVariable(
+        "pgtrace.max_known_queries",
+        "Maximum number of query ids remembered as known (for is_new)",
+        NULL,
+        &pgtrace_max_known_queries,
+        50000,
+        1000,
+        1000000,
         PGC_POSTMASTER,
         0,
         NULL, NULL, NULL);

@@ -286,6 +286,8 @@ pgtrace_record_error(uint64 fp)
 
     sqlstate = (uint32)geterrcode();
     pgtrace_error_record(fp, sqlstate);
+    /* Before the hash lock: known-set and hash locks are never nested. */
+    (void) pgtrace_known_note(fp);
     /* Text for an entry this error creates: HASH_FIND does not allocate. */
     pgtrace_hash_record_error(fp, parse_cache_lookup(fp));
     pgtrace_metrics_record_failure();
@@ -530,9 +532,12 @@ pgtrace_ExecutorEnd(QueryDesc *queryDesc)
             const char *cached = parse_cache_lookup(fp);
             char *text = cached ? pstrdup(cached) : NULL;
 
+            /* Known lock is taken and released before the hash lock. */
+            bool is_new = pgtrace_known_note(fp);
+
             pgtrace_hash_record(fp, text, ms,
                                 app_name, user_name, db_name, req_id,
-                                rows_scanned, rows_returned);
+                                rows_scanned, rows_returned, is_new);
             if (text)
                 pfree(text);
         }

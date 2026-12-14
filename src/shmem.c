@@ -12,6 +12,8 @@ void pgtrace_shmem_request(void)
 
     pgtrace_hash_request_shmem();
 
+    pgtrace_known_request_shmem();
+
     pgtrace_slow_query_request_shmem();
 
     pgtrace_error_request_shmem();
@@ -44,6 +46,8 @@ void pgtrace_shmem_startup(void)
     LWLockRelease(AddinShmemInitLock);
 
     pgtrace_hash_startup();
+
+    pgtrace_known_startup();
 
     pgtrace_slow_query_startup();
 

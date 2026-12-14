@@ -9,6 +9,7 @@ GRANT pg_read_all_stats TO regress_pgtrace_stats;
 
 SET ROLE regress_pgtrace_plain;
 SELECT pgtrace_reset();
+SELECT pgtrace_reset_known();
 SELECT * FROM pgtrace_query_stats;
 SELECT * FROM pgtrace_internal_query_stats();
 SELECT pgtrace_query_count();
@@ -25,6 +26,7 @@ SELECT count(*) = 1 AS ok FROM pgtrace_metrics;
 SELECT count(*) = 6 AS ok FROM pgtrace_latency_histogram;
 SELECT pgtrace_query_count() >= 0 AS ok;
 SELECT pgtrace_reset();
+SELECT pgtrace_reset_known();
 RESET ROLE;
 
 DROP ROLE regress_pgtrace_plain;

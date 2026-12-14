@@ -1,10 +1,11 @@
 DROP EXTENSION pgtrace;
 CREATE EXTENSION pgtrace VERSION '0.3';
 ALTER EXTENSION pgtrace UPDATE TO '0.4';
+ALTER EXTENSION pgtrace UPDATE TO '0.5';
 SELECT extversion FROM pg_extension WHERE extname = 'pgtrace';
  extversion 
 ------------
- 0.4
+ 0.5
 (1 row)
 
 SELECT count(*) >= 0 AS ok FROM pgtrace_query_stats;
@@ -26,6 +27,6 @@ SELECT count(*) AS funcs, count(*) FILTER (WHERE has_function_privilege('public'
   FROM pg_proc WHERE proname LIKE 'pgtrace\_%' AND pronamespace = 'public'::regnamespace;
  funcs | public_funcs | stats_funcs 
 -------+--------------+-------------
-     8 |            0 |           7
+     9 |            0 |           7
 (1 row)
 

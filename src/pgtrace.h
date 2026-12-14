@@ -21,6 +21,7 @@ typedef struct PgTraceMetrics
 extern PgTraceMetrics *pgtrace_metrics;
 
 #include "fingerprint.h"
+#include "known.h"
 #include "query_hash.h"
 #include "slow_query.h"
 #include "error_track.h"
@@ -31,6 +32,7 @@ extern int pgtrace_slow_query_ms;
 extern char *pgtrace_request_id;
 extern int pgtrace_max_queries;
 extern int pgtrace_max_query_text_len;
+extern int pgtrace_max_known_queries;
 
 void pgtrace_init_guc(void);
 void pgtrace_shmem_request(void);
@@ -47,6 +49,7 @@ PGDLLEXPORT Datum pgtrace_internal_latency(PG_FUNCTION_ARGS);
 
 PGDLLEXPORT Datum pgtrace_internal_query_stats(PG_FUNCTION_ARGS);
 PGDLLEXPORT Datum pgtrace_reset(PG_FUNCTION_ARGS);
+PGDLLEXPORT Datum pgtrace_reset_known(PG_FUNCTION_ARGS);
 PGDLLEXPORT Datum pgtrace_query_count(PG_FUNCTION_ARGS);
 
 PGDLLEXPORT Datum pgtrace_internal_slow_queries(PG_FUNCTION_ARGS);

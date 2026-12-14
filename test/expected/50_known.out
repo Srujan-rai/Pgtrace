@@ -1,0 +1,93 @@
+-- is_new comes from the known-query set, which pgtrace_reset() does not clear.
+SELECT pgtrace_reset();
+ pgtrace_reset 
+---------------
+ 
+(1 row)
+
+SELECT pgtrace_reset_known();
+ pgtrace_reset_known 
+---------------------
+ 
+(1 row)
+
+SELECT pgtrace_reset();
+ pgtrace_reset 
+---------------
+ 
+(1 row)
+
+SELECT 4242 AS marker_known;
+ marker_known 
+--------------
+         4242
+(1 row)
+
+SELECT is_new FROM pgtrace_query_stats WHERE query LIKE '%marker_known%' AND query NOT LIKE '%pgtrace_query_stats%';
+ is_new 
+--------
+ t
+(1 row)
+
+SELECT 4242 AS marker_known;
+ marker_known 
+--------------
+         4242
+(1 row)
+
+SELECT is_new, calls FROM pgtrace_query_stats WHERE query LIKE '%marker_known%' AND query NOT LIKE '%pgtrace_query_stats%';
+ is_new | calls 
+--------+-------
+ f      |     2
+(1 row)
+
+-- reset clears stats but the query is still known
+SELECT pgtrace_reset();
+ pgtrace_reset 
+---------------
+ 
+(1 row)
+
+SELECT 4242 AS marker_known;
+ marker_known 
+--------------
+         4242
+(1 row)
+
+SELECT is_new, calls FROM pgtrace_query_stats WHERE query LIKE '%marker_known%' AND query NOT LIKE '%pgtrace_query_stats%';
+ is_new | calls 
+--------+-------
+ f      |     1
+(1 row)
+
+-- resetting the known set makes it new again
+SELECT pgtrace_reset_known();
+ pgtrace_reset_known 
+---------------------
+ 
+(1 row)
+
+SELECT pgtrace_reset();
+ pgtrace_reset 
+---------------
+ 
+(1 row)
+
+SELECT 4242 AS marker_known;
+ marker_known 
+--------------
+         4242
+(1 row)
+
+SELECT is_new, calls FROM pgtrace_query_stats WHERE query LIKE '%marker_known%' AND query NOT LIKE '%pgtrace_query_stats%';
+ is_new | calls 
+--------+-------
+ t      |     1
+(1 row)
+
+SELECT known_queries > 0 AS known_ok, evicted_queries = 0 AS evicted_ok FROM pgtrace_metrics;
+ known_ok | evicted_ok 
+----------+------------
+ t        | t
+(1 row)
+

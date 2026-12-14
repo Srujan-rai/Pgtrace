@@ -1,4 +1,4 @@
 comment = 'PgTrace - Event-driven PostgreSQL observability'
-default_version = '0.4'
+default_version = '0.5'
 relocatable = true
 module_pathname = '$libdir/pgtrace'
