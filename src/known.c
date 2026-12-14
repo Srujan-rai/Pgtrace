@@ -102,6 +102,7 @@ pgtrace_known_note(uint64 fingerprint)
     bool present;
     uint32 bucket;
     uint32 i;
+    TimestampTz now = GetCurrentTimestamp();
 
     if (!pgtrace_known || fingerprint == 0)
         return false;
@@ -125,7 +126,7 @@ pgtrace_known_note(uint64 fingerprint)
     LWLockRelease(lock);
 
     LWLockAcquire(lock, LW_EXCLUSIVE);
-    present = known_insert_locked(fingerprint, GetCurrentTimestamp(), &added);
+    present = known_insert_locked(fingerprint, now, &added);
     if (!present)
         pgtrace_known->dropped++;
     LWLockRelease(lock);
@@ -198,4 +199,19 @@ pgtrace_known_insert_loaded(const KnownEntry *e)
     ok = known_insert_locked(e->fingerprint, e->first_seen, &added);
     LWLockRelease(lock);
     return ok;
+}
+
+uint64
+pgtrace_known_dropped(void)
+{
+    uint64 n;
+    LWLock *lock;
+
+    if (!pgtrace_known)
+        return 0;
+    lock = known_lock();
+    LWLockAcquire(lock, LW_SHARED);
+    n = pgtrace_known->dropped;
+    LWLockRelease(lock);
+    return n;
 }

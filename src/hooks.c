@@ -279,6 +279,7 @@ static void
 pgtrace_record_error(uint64 fp)
 {
     uint32 sqlstate;
+    bool is_new;
 
     if (!pgtrace_enabled || error_attributed || fp == 0)
         return;
@@ -287,9 +288,11 @@ pgtrace_record_error(uint64 fp)
     sqlstate = (uint32)geterrcode();
     pgtrace_error_record(fp, sqlstate);
     /* Before the hash lock: known-set and hash locks are never nested. */
-    (void) pgtrace_known_note(fp);
+    /* Note-then-record is not atomic: a concurrent first run may briefly see
+     * is_new on the stats row before/after ours; harmless and transient. */
+    is_new = pgtrace_known_note(fp);
     /* Text for an entry this error creates: HASH_FIND does not allocate. */
-    pgtrace_hash_record_error(fp, parse_cache_lookup(fp));
+    pgtrace_hash_record_error(fp, parse_cache_lookup(fp), is_new);
     pgtrace_metrics_record_failure();
 }
 

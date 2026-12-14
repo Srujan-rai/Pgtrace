@@ -22,6 +22,7 @@ void pgtrace_known_request_shmem(void);
 void pgtrace_known_startup(void);
 bool pgtrace_known_note(uint64 fingerprint);
 uint64 pgtrace_known_count(void);
+uint64 pgtrace_known_dropped(void);
 void pgtrace_known_reset(void);
 uint32 pgtrace_known_snapshot(KnownEntry *out, uint32 max);
 bool pgtrace_known_insert_loaded(const KnownEntry *e);

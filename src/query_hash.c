@@ -280,7 +280,7 @@ void pgtrace_hash_record(uint64 fingerprint, const char *norm_text, double durat
  * catalog access, no palloc.
  */
 void
-pgtrace_hash_record_error(uint64 fingerprint, const char *norm_text)
+pgtrace_hash_record_error(uint64 fingerprint, const char *norm_text, bool is_new)
 {
     LWLock *lock;
     QueryStats *entry;
@@ -297,6 +297,8 @@ pgtrace_hash_record_error(uint64 fingerprint, const char *norm_text)
     if (entry)
     {
         entry->errors++;
+        if (is_new)
+            entry->is_new = true;
         entry->last_seen = GetCurrentTimestamp();
         if (text_len > 0)
         {

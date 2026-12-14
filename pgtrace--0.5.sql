@@ -4,7 +4,8 @@
 /* Global metrics view */
 CREATE FUNCTION pgtrace_internal_metrics()
 RETURNS TABLE (queries_total bigint, queries_failed bigint, slow_queries bigint,
-               dropped_queries bigint, evicted_queries bigint, known_queries bigint)
+               dropped_queries bigint, evicted_queries bigint, known_queries bigint,
+               known_dropped bigint)
 AS 'MODULE_PATHNAME', 'pgtrace_internal_metrics'
 LANGUAGE C STRICT;
 
