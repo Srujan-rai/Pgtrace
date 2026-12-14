@@ -61,7 +61,7 @@ void pgtrace_hash_startup(void);
 void pgtrace_hash_record(uint64 fingerprint, const char *norm_text, double duration_ms,
                          const char *app_name, const char *user_name, const char *db_name,
                          const char *req_id, uint64 rows_scanned, uint64 rows_returned);
-void pgtrace_hash_record_error(uint64 fingerprint);
+void pgtrace_hash_record_error(uint64 fingerprint, const char *norm_text);
 uint32 pgtrace_hash_table_size(void);
 QueryStats *pgtrace_hash_entry(uint32 slot);
 const char *pgtrace_hash_entry_text(uint32 slot);

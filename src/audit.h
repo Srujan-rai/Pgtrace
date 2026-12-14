@@ -42,3 +42,4 @@ void pgtrace_audit_record(uint64 fingerprint, AuditOpType op_type,
                           const char *user, const char *database,
                           int64 rows_affected, double duration_ms);
 uint32 pgtrace_audit_count(void);
+void pgtrace_audit_reset(void);

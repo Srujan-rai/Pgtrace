@@ -78,6 +78,20 @@ void pgtrace_error_record(uint64 fingerprint, uint32 sqlstate)
     LWLockRelease(&lock->lock);
 }
 
+void
+pgtrace_error_reset(void)
+{
+    LWLockPadded *lock;
+
+    if (!pgtrace_error_buffer)
+        return;
+
+    lock = GetNamedLWLockTranche("pgtrace_error_track");
+    LWLockAcquire(&lock->lock, LW_EXCLUSIVE);
+    memset(pgtrace_error_buffer, 0, sizeof(ErrorTrackBuffer));
+    LWLockRelease(&lock->lock);
+}
+
 uint32
 pgtrace_error_count(void)
 {

@@ -72,6 +72,20 @@ void pgtrace_audit_record(uint64 fingerprint, AuditOpType op_type,
     LWLockRelease(&lock->lock);
 }
 
+void
+pgtrace_audit_reset(void)
+{
+    LWLockPadded *lock;
+
+    if (!pgtrace_audit_buffer)
+        return;
+
+    lock = GetNamedLWLockTranche("pgtrace_audit");
+    LWLockAcquire(&lock->lock, LW_EXCLUSIVE);
+    memset(pgtrace_audit_buffer, 0, sizeof(AuditEventBuffer));
+    LWLockRelease(&lock->lock);
+}
+
 uint32
 pgtrace_audit_count(void)
 {

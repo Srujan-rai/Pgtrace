@@ -273,24 +273,41 @@ void pgtrace_hash_record(uint64 fingerprint, const char *norm_text, double durat
 }
 
 /*
- * Bumps errors of an existing entry; never creates one. Called on the error path:
- * lock-only, no catalog access, no palloc.
+ * Counts an error against the statement, creating the entry (calls = 0) when its
+ * very first execution failed; norm_text (may be NULL) is the already-clipped text
+ * from the backend-local parse cache. Called on the error path: lock-only, no
+ * catalog access, no palloc.
  */
 void
-pgtrace_hash_record_error(uint64 fingerprint)
+pgtrace_hash_record_error(uint64 fingerprint, const char *norm_text)
 {
     LWLock *lock;
     QueryStats *entry;
-    uint32 slot;
+    int text_len;
 
     if (!pgtrace_query_hash || fingerprint == 0)
         return;
 
+    text_len = clipped_text_len(norm_text);
+
     lock = hash_lock();
     LWLockAcquire(lock, LW_EXCLUSIVE);
-    entry = find_entry(fingerprint, &slot);
+    entry = find_or_create_entry(fingerprint, norm_text, text_len);
     if (entry)
+    {
         entry->errors++;
+        entry->last_seen = GetCurrentTimestamp();
+        if (text_len > 0)
+        {
+            char *text = (char *)pgtrace_hash_entry_text((uint32)(entry - hash_entries));
+
+            if (text[0] == '\0')
+            {
+                memcpy(text, norm_text, text_len);
+                text[text_len] = '\0';
+            }
+        }
+    }
     LWLockRelease(lock);
 }
 

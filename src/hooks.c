@@ -167,7 +167,7 @@ pgtrace_post_parse_analyze(ParseState *pstate, Query *query, JumbleState *jstate
         prev_post_parse_analyze(pstate, query, jstate);
 
     query_id = (uint64)query->queryId;
-    if (IsParallelWorker() || !pgtrace_query_hash || !jstate || query_id == 0 ||
+    if (!pgtrace_enabled || IsParallelWorker() || !pgtrace_query_hash || !jstate || query_id == 0 ||
         query->commandType == CMD_UTILITY || !pstate->p_sourcetext)
         return;
 
@@ -202,7 +202,7 @@ static bool error_attributed = false;
 static inline bool
 pgtrace_tracking(void)
 {
-    return pgtrace_query_hash != NULL && !IsParallelWorker();
+    return pgtrace_enabled && pgtrace_query_hash != NULL && !IsParallelWorker();
 }
 
 static void
@@ -241,13 +241,14 @@ pgtrace_record_error(uint64 fp)
 {
     uint32 sqlstate;
 
-    if (error_attributed || fp == 0)
+    if (!pgtrace_enabled || error_attributed || fp == 0)
         return;
     error_attributed = true;
 
     sqlstate = (uint32)geterrcode();
     pgtrace_error_record(fp, sqlstate);
-    pgtrace_hash_record_error(fp);
+    /* Text for an entry this error creates: HASH_FIND does not allocate. */
+    pgtrace_hash_record_error(fp, parse_cache_lookup(fp));
     pgtrace_metrics_record_failure();
 }
 

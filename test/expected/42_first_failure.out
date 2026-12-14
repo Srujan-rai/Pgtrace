@@ -1,0 +1,37 @@
+SELECT pgtrace_reset();
+ pgtrace_reset 
+---------------
+ 
+(1 row)
+
+-- A statement whose very first execution fails still gets an entry (calls = 0).
+CREATE TABLE ff1 AS SELECT 0 AS z;
+SELECT 1/z AS probe_firstfail FROM ff1;
+ERROR:  division by zero
+SELECT calls, errors, query <> '' AS has_text FROM pgtrace_query_stats WHERE query ILIKE '%probe_firstfail%';
+ calls | errors | has_text 
+-------+--------+----------
+     0 |      1 | t
+(1 row)
+
+SELECT error_code, error_count FROM pgtrace_failing_queries WHERE query ILIKE '%probe_firstfail%';
+ error_code | error_count 
+------------+-------------
+ 22012      |           1
+(1 row)
+
+-- A later success on the same statement counts as a call and keeps the error.
+UPDATE ff1 SET z = 1;
+SELECT 1/z AS probe_firstfail FROM ff1;
+ probe_firstfail 
+-----------------
+               1
+(1 row)
+
+SELECT calls, errors FROM pgtrace_query_stats WHERE query ILIKE '%probe_firstfail%';
+ calls | errors 
+-------+--------
+     1 |      1
+(1 row)
+
+DROP TABLE ff1;

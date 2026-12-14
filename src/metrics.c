@@ -66,6 +66,20 @@ void pgtrace_record_query(double duration_ms)
     LWLockRelease(&pgtrace_metrics->lock);
 }
 
+/* Zeroes the counters and histogram; start_time is the server's, not the data's. */
+void pgtrace_metrics_reset(void)
+{
+    if (!pgtrace_metrics)
+        return;
+
+    LWLockAcquire(&pgtrace_metrics->lock, LW_EXCLUSIVE);
+    pgtrace_metrics->queries_total = 0;
+    pgtrace_metrics->queries_failed = 0;
+    pgtrace_metrics->slow_queries = 0;
+    memset(pgtrace_metrics->latency_buckets, 0, sizeof(pgtrace_metrics->latency_buckets));
+    LWLockRelease(&pgtrace_metrics->lock);
+}
+
 /* Called on the error path: lock-only. */
 void pgtrace_metrics_record_failure(void)
 {
@@ -339,6 +353,10 @@ PG_FUNCTION_INFO_V1(pgtrace_reset);
 PGDLLEXPORT Datum pgtrace_reset(PG_FUNCTION_ARGS)
 {
     pgtrace_hash_reset();
+    pgtrace_slow_query_reset();
+    pgtrace_error_reset();
+    pgtrace_audit_reset();
+    pgtrace_metrics_reset();
     PG_RETURN_VOID();
 }
 

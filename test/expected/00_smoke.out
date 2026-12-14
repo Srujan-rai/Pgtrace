@@ -53,3 +53,20 @@ SELECT count(*) = 6 AS ok FROM pgtrace_latency_histogram;
  t
 (1 row)
 
+-- Privileges are the same on a fresh 0.4 and after upgrading from 0.3.
+SELECT count(*) AS views, count(*) FILTER (WHERE has_table_privilege('public', oid, 'SELECT')) AS public_views,
+       count(*) FILTER (WHERE has_table_privilege('pg_read_all_stats', oid, 'SELECT')) AS stats_views
+  FROM pg_class WHERE relname LIKE 'pgtrace\_%' AND relkind = 'v';
+ views | public_views | stats_views 
+-------+--------------+-------------
+     7 |            0 |           7
+(1 row)
+
+SELECT count(*) AS funcs, count(*) FILTER (WHERE has_function_privilege('public', oid, 'EXECUTE')) AS public_funcs,
+       count(*) FILTER (WHERE has_function_privilege('pg_read_all_stats', oid, 'EXECUTE')) AS stats_funcs
+  FROM pg_proc WHERE proname LIKE 'pgtrace\_%' AND pronamespace = 'public'::regnamespace;
+ funcs | public_funcs | stats_funcs 
+-------+--------------+-------------
+     8 |            0 |           7
+(1 row)
+

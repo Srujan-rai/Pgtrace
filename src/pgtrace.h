@@ -41,6 +41,7 @@ uint64 pgtrace_query_identity(QueryDesc *qd);
 
 void pgtrace_record_query(double duration_ms);
 void pgtrace_metrics_record_failure(void);
+void pgtrace_metrics_reset(void);
 PGDLLEXPORT Datum pgtrace_internal_metrics(PG_FUNCTION_ARGS);
 PGDLLEXPORT Datum pgtrace_internal_latency(PG_FUNCTION_ARGS);
 

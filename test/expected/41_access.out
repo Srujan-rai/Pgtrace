@@ -1,0 +1,75 @@
+SELECT pgtrace_reset();
+ pgtrace_reset 
+---------------
+ 
+(1 row)
+
+CREATE ROLE regress_pgtrace_plain;
+CREATE ROLE regress_pgtrace_stats;
+GRANT pg_read_all_stats TO regress_pgtrace_stats;
+SET ROLE regress_pgtrace_plain;
+SELECT pgtrace_reset();
+ERROR:  permission denied for function pgtrace_reset
+SELECT * FROM pgtrace_query_stats;
+ERROR:  permission denied for view pgtrace_query_stats
+SELECT * FROM pgtrace_internal_query_stats();
+ERROR:  permission denied for function pgtrace_internal_query_stats
+SELECT pgtrace_query_count();
+ERROR:  permission denied for function pgtrace_query_count
+SELECT * FROM pgtrace_metrics;
+ERROR:  permission denied for view pgtrace_metrics
+RESET ROLE;
+SET ROLE regress_pgtrace_stats;
+SELECT count(*) >= 0 AS ok FROM pgtrace_query_stats;
+ ok 
+----
+ t
+(1 row)
+
+SELECT count(*) >= 0 AS ok FROM pgtrace_alien_queries;
+ ok 
+----
+ t
+(1 row)
+
+SELECT count(*) >= 0 AS ok FROM pgtrace_slow_queries;
+ ok 
+----
+ t
+(1 row)
+
+SELECT count(*) >= 0 AS ok FROM pgtrace_failing_queries;
+ ok 
+----
+ t
+(1 row)
+
+SELECT count(*) >= 0 AS ok FROM pgtrace_audit_events;
+ ok 
+----
+ t
+(1 row)
+
+SELECT count(*) = 1 AS ok FROM pgtrace_metrics;
+ ok 
+----
+ t
+(1 row)
+
+SELECT count(*) = 6 AS ok FROM pgtrace_latency_histogram;
+ ok 
+----
+ t
+(1 row)
+
+SELECT pgtrace_query_count() >= 0 AS ok;
+ ok 
+----
+ t
+(1 row)
+
+SELECT pgtrace_reset();
+ERROR:  permission denied for function pgtrace_reset
+RESET ROLE;
+DROP ROLE regress_pgtrace_plain;
+DROP ROLE regress_pgtrace_stats;

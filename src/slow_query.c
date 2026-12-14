@@ -71,6 +71,20 @@ void pgtrace_slow_query_record(uint64 fingerprint, double duration_ms,
     LWLockRelease(&lock->lock);
 }
 
+void
+pgtrace_slow_query_reset(void)
+{
+    LWLockPadded *lock;
+
+    if (!pgtrace_slow_query_buffer)
+        return;
+
+    lock = GetNamedLWLockTranche("pgtrace_slow_query");
+    LWLockAcquire(&lock->lock, LW_EXCLUSIVE);
+    memset(pgtrace_slow_query_buffer, 0, sizeof(SlowQueryRingBuffer));
+    LWLockRelease(&lock->lock);
+}
+
 uint32
 pgtrace_slow_query_count(void)
 {

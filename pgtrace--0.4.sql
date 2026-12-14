@@ -150,3 +150,33 @@ LANGUAGE C STRICT;
 
 CREATE VIEW pgtrace_audit_events AS SELECT * FROM pgtrace_internal_audit_events()
 ORDER BY event_timestamp DESC;
+
+/* Access control: no PUBLIC access. Monitoring roles (pg_read_all_stats) may read the
+ * views and call the readers; pgtrace_reset() stays superuser-only (no grant). The
+ * views run their functions as the view owner, so the SELECT grants alone suffice for
+ * view users; the EXECUTE grants are for direct callers. */
+REVOKE ALL ON FUNCTION
+  pgtrace_internal_metrics(), pgtrace_internal_latency(),
+  pgtrace_internal_query_stats(), pgtrace_internal_slow_queries(),
+  pgtrace_internal_failing_queries(), pgtrace_internal_audit_events(),
+  pgtrace_query_count(), pgtrace_reset()
+FROM PUBLIC;
+
+REVOKE ALL ON
+  pgtrace_metrics, pgtrace_latency_histogram, pgtrace_query_stats,
+  pgtrace_alien_queries, pgtrace_slow_queries, pgtrace_failing_queries,
+  pgtrace_audit_events
+FROM PUBLIC;
+
+GRANT SELECT ON
+  pgtrace_metrics, pgtrace_latency_histogram, pgtrace_query_stats,
+  pgtrace_alien_queries, pgtrace_slow_queries, pgtrace_failing_queries,
+  pgtrace_audit_events
+TO pg_read_all_stats;
+
+GRANT EXECUTE ON FUNCTION
+  pgtrace_internal_metrics(), pgtrace_internal_latency(),
+  pgtrace_internal_query_stats(), pgtrace_internal_slow_queries(),
+  pgtrace_internal_failing_queries(), pgtrace_internal_audit_events(),
+  pgtrace_query_count()
+TO pg_read_all_stats;

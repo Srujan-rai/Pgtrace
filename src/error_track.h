@@ -26,3 +26,4 @@ void pgtrace_error_request_shmem(void);
 void pgtrace_error_startup(void);
 void pgtrace_error_record(uint64 fingerprint, uint32 sqlstate);
 uint32 pgtrace_error_count(void);
+void pgtrace_error_reset(void);

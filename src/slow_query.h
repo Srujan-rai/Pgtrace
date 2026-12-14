@@ -31,3 +31,4 @@ void pgtrace_slow_query_record(uint64 fingerprint, double duration_ms,
                                const char *app_name, const char *user,
                                int64 rows_processed);
 uint32 pgtrace_slow_query_count(void);
+void pgtrace_slow_query_reset(void);
