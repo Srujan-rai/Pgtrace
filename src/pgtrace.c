@@ -1,6 +1,11 @@
 #include <postgres.h>
 #include <miscadmin.h>
 #include <storage/ipc.h>
+#if PG_VERSION_NUM >= 160000
+#include <nodes/queryjumble.h>
+#else
+#include <utils/queryjumble.h>
+#endif
 #include "pgtrace.h"
 
 PG_MODULE_MAGIC;
@@ -37,6 +42,9 @@ void _PG_init(void)
         return;
 
     pgtrace_init_guc();
+
+    /* Have the core compute queryId (compute_query_id = auto) for pgtrace_query_identity(). */
+    EnableQueryId();
 
     prev_shmem_request_hook = shmem_request_hook;
     shmem_request_hook = pgtrace_shmem_request_hook;

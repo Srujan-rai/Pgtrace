@@ -1,52 +1,109 @@
 #include <postgres.h>
+#include <mb/pg_wchar.h>
 #include <storage/shmem.h>
 #include <storage/lwlock.h>
 #include <utils/timestamp.h>
+#include "pgtrace.h"
 #include "query_hash.h"
 
 PgTraceQueryHash *pgtrace_query_hash = NULL;
 
+/* Backend-local views into the shared segment, derived from pgtrace_query_hash. */
+static QueryStats *hash_entries = NULL;
+static char *hash_texts = NULL;
+static uint32 hash_table_size = 0;
+
+static Size
+hash_header_size(void)
+{
+    return MAXALIGN(sizeof(PgTraceQueryHash));
+}
+
+static Size
+hash_entries_size(void)
+{
+    return mul_size(mul_size(2, (Size)pgtrace_max_queries), sizeof(QueryStats));
+}
+
+static Size
+hash_texts_size(void)
+{
+    return mul_size(mul_size(2, (Size)pgtrace_max_queries), (Size)pgtrace_max_query_text_len);
+}
+
+Size
+pgtrace_hash_shmem_size(void)
+{
+    return add_size(add_size(hash_header_size(), hash_entries_size()), hash_texts_size());
+}
+
 void pgtrace_hash_request_shmem(void)
 {
-    RequestAddinShmemSpace(sizeof(PgTraceQueryHash));
+    RequestAddinShmemSpace(pgtrace_hash_shmem_size());
     RequestNamedLWLockTranche("pgtrace_query_hash", 1);
 }
 
 void pgtrace_hash_startup(void)
 {
     bool found;
+    Size size = pgtrace_hash_shmem_size();
 
     LWLockAcquire(AddinShmemInitLock, LW_EXCLUSIVE);
 
-    pgtrace_query_hash = ShmemInitStruct(
-        "pgtrace_query_hash",
-        sizeof(PgTraceQueryHash),
-        &found);
+    pgtrace_query_hash = ShmemInitStruct("pgtrace_query_hash", size, &found);
 
     if (!found)
-    {
-        memset(pgtrace_query_hash, 0, sizeof(PgTraceQueryHash));
-    }
+        memset(pgtrace_query_hash, 0, size);
 
     LWLockRelease(AddinShmemInitLock);
+
+    hash_table_size = (uint32)(2 * pgtrace_max_queries);
+    hash_entries = (QueryStats *)((char *)pgtrace_query_hash + hash_header_size());
+    hash_texts = (char *)hash_entries + hash_entries_size();
 }
 
-static inline uint64
+static LWLock *
+hash_lock(void)
+{
+    return &GetNamedLWLockTranche("pgtrace_query_hash")->lock;
+}
+
+uint32
+pgtrace_hash_table_size(void)
+{
+    return hash_table_size;
+}
+
+/* Caller holds the hash lock. */
+QueryStats *
+pgtrace_hash_entry(uint32 slot)
+{
+    return &hash_entries[slot];
+}
+
+/* Caller holds the hash lock. */
+const char *
+pgtrace_hash_entry_text(uint32 slot)
+{
+    return hash_texts + (Size)slot * (Size)pgtrace_max_query_text_len;
+}
+
+static inline uint32
 hash_bucket(uint64 fingerprint)
 {
-    return fingerprint % PGTRACE_HASH_TABLE_SIZE;
+    return (uint32)(fingerprint % hash_table_size);
 }
 
 static QueryStats *
-find_entry(uint64 fingerprint)
+find_entry(uint64 fingerprint, uint32 *slot)
 {
-    uint64 bucket = hash_bucket(fingerprint);
-    uint64 i;
+    uint32 bucket = hash_bucket(fingerprint);
+    uint32 i;
 
-    for (i = 0; i < PGTRACE_HASH_TABLE_SIZE; i++)
+    for (i = 0; i < hash_table_size; i++)
     {
-        uint64 idx = (bucket + i) % PGTRACE_HASH_TABLE_SIZE;
-        QueryStats *entry = &pgtrace_query_hash->entries[idx];
+        uint32 idx = (bucket + i) % hash_table_size;
+        QueryStats *entry = &hash_entries[idx];
 
         /* Safe to stop here only because entries are never individually invalidated;
          * only pgtrace_hash_reset() clears the table, so probe chains have no gaps. */
@@ -54,31 +111,52 @@ find_entry(uint64 fingerprint)
             return NULL;
 
         if (entry->fingerprint == fingerprint)
+        {
+            *slot = idx;
             return entry;
+        }
     }
 
     return NULL;
 }
 
+/*
+ * Returns NULL (and counts a drop) when the fingerprint is new but the table already
+ * holds pgtrace_max_queries entries. The table has twice that many slots, so a probe
+ * for a missing key always ends at an invalid slot.
+ */
 static QueryStats *
-find_or_create_entry(uint64 fingerprint)
+find_or_create_entry(uint64 fingerprint, const char *norm_text, int text_len)
 {
-    uint64 bucket = hash_bucket(fingerprint);
-    uint64 i;
+    uint32 bucket = hash_bucket(fingerprint);
+    uint32 i;
 
-    for (i = 0; i < PGTRACE_HASH_TABLE_SIZE; i++)
+    for (i = 0; i < hash_table_size; i++)
     {
-        uint64 idx = (bucket + i) % PGTRACE_HASH_TABLE_SIZE;
-        QueryStats *entry = &pgtrace_query_hash->entries[idx];
+        uint32 idx = (bucket + i) % hash_table_size;
+        QueryStats *entry = &hash_entries[idx];
 
         if (!entry->valid)
         {
+            char *text;
+
+            if (pgtrace_query_hash->num_entries >= (uint64)pgtrace_max_queries)
+            {
+                pgtrace_query_hash->dropped++;
+                return NULL;
+            }
+
             memset(entry, 0, sizeof(QueryStats));
             entry->fingerprint = fingerprint;
             entry->valid = true;
             entry->first_seen = GetCurrentTimestamp();
             entry->last_seen = entry->first_seen;
             pgtrace_query_hash->num_entries++;
+
+            text = (char *)pgtrace_hash_entry_text(idx);
+            if (text_len > 0)
+                memcpy(text, norm_text, text_len);
+            text[text_len] = '\0';
 
             if (i > 0)
                 pgtrace_query_hash->collisions++;
@@ -90,27 +168,33 @@ find_or_create_entry(uint64 fingerprint)
             return entry;
     }
 
+    pgtrace_query_hash->dropped++;
     return NULL;
 }
 
-void pgtrace_hash_record(uint64 fingerprint, double duration_ms, bool failed,
+void pgtrace_hash_record(uint64 fingerprint, const char *norm_text, double duration_ms,
                          const char *app_name, const char *user_name, const char *db_name,
                          const char *req_id, uint64 rows_scanned, uint64 rows_returned)
 {
     QueryStats *entry;
     double baseline_latency;
     bool is_first_call;
-    LWLockPadded *lock;
+    int text_len = 0;
+    LWLock *lock;
 
     if (!pgtrace_query_hash)
         return;
 
+    /* Clip before locking so a multibyte character is never split. */
+    if (norm_text)
+        text_len = pg_mbcliplen(norm_text, (int)strlen(norm_text), pgtrace_max_query_text_len - 1);
+
     baseline_latency = pgtrace_hash_get_baseline_latency();
 
-    lock = GetNamedLWLockTranche("pgtrace_query_hash");
-    LWLockAcquire(&lock->lock, LW_EXCLUSIVE);
+    lock = hash_lock();
+    LWLockAcquire(lock, LW_EXCLUSIVE);
 
-    entry = find_or_create_entry(fingerprint);
+    entry = find_or_create_entry(fingerprint, norm_text, text_len);
     if (entry)
     {
         is_first_call = (entry->calls == 0);
@@ -118,9 +202,6 @@ void pgtrace_hash_record(uint64 fingerprint, double duration_ms, bool failed,
         entry->calls++;
         entry->total_time_ms += duration_ms;
         entry->last_seen = GetCurrentTimestamp();
-
-        if (failed)
-            entry->errors++;
 
         if (duration_ms > entry->max_time_ms)
             entry->max_time_ms = duration_ms;
@@ -134,13 +215,13 @@ void pgtrace_hash_record(uint64 fingerprint, double duration_ms, bool failed,
         entry->total_rows_returned += rows_returned;
 
         if (app_name)
-            snprintf(entry->last_app_name, sizeof(entry->last_app_name), "%s", app_name);
+            strlcpy(entry->last_app_name, app_name, sizeof(entry->last_app_name));
         if (user_name)
-            snprintf(entry->last_user, sizeof(entry->last_user), "%s", user_name);
+            strlcpy(entry->last_user, user_name, sizeof(entry->last_user));
         if (db_name)
-            snprintf(entry->last_database, sizeof(entry->last_database), "%s", db_name);
+            strlcpy(entry->last_database, db_name, sizeof(entry->last_database));
         if (req_id)
-            snprintf(entry->last_request_id, sizeof(entry->last_request_id), "%s", req_id);
+            strlcpy(entry->last_request_id, req_id, sizeof(entry->last_request_id));
 
         entry->latency_samples[entry->sample_pos] = duration_ms;
         entry->sample_pos = (entry->sample_pos + 1) % PGTRACE_LATENCY_BUCKETS;
@@ -156,74 +237,88 @@ void pgtrace_hash_record(uint64 fingerprint, double duration_ms, bool failed,
             entry->is_anomalous = true;
     }
 
-    LWLockRelease(&lock->lock);
+    LWLockRelease(lock);
 }
 
-QueryStats *
-pgtrace_hash_get(uint64 fingerprint)
+/*
+ * Copies the stored text for fingerprint into buf. Returns false (buf untouched) when
+ * the fingerprint is not in the table. Takes the hash lock itself, so callers must not
+ * hold it.
+ */
+bool
+pgtrace_hash_lookup_text(uint64 fingerprint, char *buf, Size buflen)
 {
-    QueryStats *entry;
-    LWLockPadded *lock;
+    LWLock *lock;
+    uint32 slot;
+    bool found = false;
 
-    if (!pgtrace_query_hash)
-        return NULL;
+    if (!pgtrace_query_hash || buflen == 0)
+        return false;
 
-    lock = GetNamedLWLockTranche("pgtrace_query_hash");
-    LWLockAcquire(&lock->lock, LW_SHARED);
-    entry = find_entry(fingerprint);
-    LWLockRelease(&lock->lock);
+    lock = hash_lock();
+    LWLockAcquire(lock, LW_SHARED);
+    if (find_entry(fingerprint, &slot))
+    {
+        strlcpy(buf, pgtrace_hash_entry_text(slot), buflen);
+        found = true;
+    }
+    LWLockRelease(lock);
 
-    return entry;
+    return found;
 }
 
 uint64
 pgtrace_hash_count(void)
 {
     uint64 count;
-    LWLockPadded *lock;
+    LWLock *lock;
 
     if (!pgtrace_query_hash)
         return 0;
 
-    lock = GetNamedLWLockTranche("pgtrace_query_hash");
-    LWLockAcquire(&lock->lock, LW_SHARED);
+    lock = hash_lock();
+    LWLockAcquire(lock, LW_SHARED);
     count = pgtrace_query_hash->num_entries;
-    LWLockRelease(&lock->lock);
+    LWLockRelease(lock);
 
     return count;
 }
 
 void pgtrace_hash_reset(void)
 {
-    LWLockPadded *lock;
+    LWLock *lock;
 
     if (!pgtrace_query_hash)
         return;
 
-    lock = GetNamedLWLockTranche("pgtrace_query_hash");
-    LWLockAcquire(&lock->lock, LW_EXCLUSIVE);
-    memset(pgtrace_query_hash->entries, 0, sizeof(pgtrace_query_hash->entries));
+    lock = hash_lock();
+    LWLockAcquire(lock, LW_EXCLUSIVE);
+    /* Texts need no clearing: a slot's text is rewritten whenever the slot is (re)used. */
+    memset(hash_entries, 0, hash_entries_size());
     pgtrace_query_hash->num_entries = 0;
     pgtrace_query_hash->collisions = 0;
-    LWLockRelease(&lock->lock);
+    pgtrace_query_hash->dropped = 0;
+    pgtrace_query_hash->baseline_sum = 0.0;
+    pgtrace_query_hash->baseline_count = 0;
+    LWLockRelease(lock);
 }
 
 double pgtrace_hash_get_baseline_latency(void)
 {
     double sum = 0.0;
     uint64 count = 0;
-    uint64 i;
-    LWLockPadded *lock;
+    uint32 i;
+    LWLock *lock;
 
     if (!pgtrace_query_hash)
         return 0.0;
 
-    lock = GetNamedLWLockTranche("pgtrace_query_hash");
-    LWLockAcquire(&lock->lock, LW_SHARED);
+    lock = hash_lock();
+    LWLockAcquire(lock, LW_SHARED);
 
-    for (i = 0; i < PGTRACE_HASH_TABLE_SIZE; i++)
+    for (i = 0; i < hash_table_size; i++)
     {
-        QueryStats *entry = &pgtrace_query_hash->entries[i];
+        QueryStats *entry = &hash_entries[i];
         if (entry->valid && entry->calls > 0)
         {
             sum += (entry->total_time_ms / entry->calls);
@@ -231,7 +326,7 @@ double pgtrace_hash_get_baseline_latency(void)
         }
     }
 
-    LWLockRelease(&lock->lock);
+    LWLockRelease(lock);
 
     return (count > 0) ? (sum / count) : 0.0;
 }

@@ -5,6 +5,8 @@
 bool pgtrace_enabled = true;
 int pgtrace_slow_query_ms = 200;
 char *pgtrace_request_id = NULL;
+int pgtrace_max_queries = 5000;
+int pgtrace_max_query_text_len = 1024;
 
 void pgtrace_init_guc(void)
 {
@@ -39,4 +41,30 @@ void pgtrace_init_guc(void)
         PGC_USERSET,
         0,
         NULL, NULL, NULL);
+
+    DefineCustomIntVariable(
+        "pgtrace.max_queries",
+        "Maximum number of distinct queries tracked",
+        NULL,
+        &pgtrace_max_queries,
+        5000,
+        100,
+        100000,
+        PGC_POSTMASTER,
+        0,
+        NULL, NULL, NULL);
+
+    DefineCustomIntVariable(
+        "pgtrace.max_query_text_len",
+        "Maximum stored length in bytes of a normalized query text, including the terminator",
+        NULL,
+        &pgtrace_max_query_text_len,
+        1024,
+        64,
+        8192,
+        PGC_POSTMASTER,
+        0,
+        NULL, NULL, NULL);
+
+    MarkGUCPrefixReserved("pgtrace");
 }

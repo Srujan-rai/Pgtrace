@@ -52,7 +52,8 @@ RETURNS TABLE (
   last_database text,
   last_request_id text,
   p95_ms double precision,
-  p99_ms double precision
+  p99_ms double precision,
+  query text
 )
 AS 'MODULE_PATHNAME', 'pgtrace_internal_query_stats'
 LANGUAGE C STRICT;
@@ -80,7 +81,8 @@ SELECT
   p95_ms,
   p99_ms,
   first_seen,
-  last_seen
+  last_seen,
+  query
 FROM pgtrace_internal_query_stats()
 WHERE is_new OR is_anomalous
 ORDER BY 
@@ -97,7 +99,8 @@ RETURNS TABLE (
   query_time timestamptz,
   application_name text,
   db_user text,
-  rows_processed bigint
+  rows_processed bigint,
+  query text
 )
 AS 'MODULE_PATHNAME', 'pgtrace_internal_slow_queries'
 LANGUAGE C STRICT;
@@ -121,7 +124,8 @@ RETURNS TABLE (
   fingerprint bigint,
   error_code text,
   error_count bigint,
-  last_error_at timestamptz
+  last_error_at timestamptz,
+  query text
 )
 AS 'MODULE_PATHNAME', 'pgtrace_internal_failing_queries'
 LANGUAGE C STRICT;

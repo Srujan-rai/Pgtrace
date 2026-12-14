@@ -19,6 +19,10 @@ make install
 
 CONF=$(psql -U postgres -Atc 'SHOW config_file')
 CLUSTER=$(pg_lsclusters -h | awk -v v="$PGVER" '$1 == v && $4 == "online" { print $2; exit }')
+if [ -z "$CLUSTER" ]; then
+    echo "ci.sh: no online PostgreSQL $PGVER cluster found (pg_lsclusters)" >&2
+    exit 1
+fi
 cat test/pgtrace.conf >> "$CONF"
 pg_ctlcluster "$PGVER" "$CLUSTER" restart
 

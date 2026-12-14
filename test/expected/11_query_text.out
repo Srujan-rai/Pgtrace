@@ -1,0 +1,57 @@
+SELECT pgtrace_reset();
+ pgtrace_reset 
+---------------
+ 
+(1 row)
+
+SHOW pgtrace.max_queries;
+ pgtrace.max_queries 
+---------------------
+ 200
+(1 row)
+
+SHOW pgtrace.max_query_text_len;
+ pgtrace.max_query_text_len 
+----------------------------
+ 1024
+(1 row)
+
+-- A long multibyte statement is truncated on a character boundary (the 14-byte
+-- prefix 'select -? as "' puts byte 1023 in the middle of an 'é').
+SET client_min_messages = warning;
+\set ECHO none
+ ééééééééééééééééééééééééééééééé 
+---------------------------------
+                              -1
+(1 row)
+
+RESET client_min_messages;
+SELECT octet_length(query) AS bytes,
+       octet_length(query) <= 1023 AS fits,
+       query IS NOT NULL AS ok,
+       right(query, 1) = 'é' AS whole_char
+FROM pgtrace_query_stats WHERE query LIKE 'select -? as "é%';
+ bytes | fits | ok | whole_char 
+-------+------+----+------------
+  1022 | t    | t  | t
+(1 row)
+
+-- The query column exists on the slow and failing views too.
+SELECT count(*) >= 0 AS ok FROM pgtrace_slow_queries WHERE query IS NULL OR query IS NOT NULL;
+ ok 
+----
+ t
+(1 row)
+
+SELECT count(*) >= 0 AS ok FROM pgtrace_failing_queries WHERE query IS NULL OR query IS NOT NULL;
+ ok 
+----
+ t
+(1 row)
+
+SELECT count(*) >= 0 AS ok FROM pgtrace_alien_queries WHERE query IS NULL OR query IS NOT NULL;
+ ok 
+----
+ t
+(1 row)
+

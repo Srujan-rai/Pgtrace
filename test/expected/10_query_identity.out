@@ -1,0 +1,62 @@
+SELECT pgtrace_reset();
+ pgtrace_reset 
+---------------
+ 
+(1 row)
+
+-- Same statement shape with different literals shares one entry (queryId).
+SELECT 1 AS probe_a WHERE 1 = 1;
+ probe_a 
+---------
+       1
+(1 row)
+
+SELECT 1 AS probe_a WHERE 2 = 2;
+ probe_a 
+---------
+       1
+(1 row)
+
+SELECT calls, query FROM pgtrace_query_stats WHERE query LIKE '%probe_a%';
+ calls |              query              
+-------+---------------------------------
+     2 | select ? as probe_a where ? = ?
+(1 row)
+
+-- Prepared statement executions share one entry.
+PREPARE p(int) AS SELECT $1 AS probe_b;
+EXECUTE p(1);
+ probe_b 
+---------
+       1
+(1 row)
+
+EXECUTE p(2);
+ probe_b 
+---------
+       2
+(1 row)
+
+SELECT calls, query FROM pgtrace_query_stats WHERE query LIKE '%probe_b%';
+ calls |                 query                  
+-------+----------------------------------------
+     2 | prepare p(int) as select $1 as probe_b
+(1 row)
+
+DEALLOCATE p;
+-- Digits inside identifiers are kept.
+CREATE TABLE t1 (c1 int);
+INSERT INTO t1 VALUES (1);
+SELECT c1 FROM t1;
+ c1 
+----
+  1
+(1 row)
+
+SELECT query FROM pgtrace_query_stats WHERE query LIKE '%from t1%';
+       query       
+-------------------
+ select c1 from t1
+(1 row)
+
+DROP TABLE t1;

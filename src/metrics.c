@@ -175,13 +175,18 @@ PGDLLEXPORT Datum pgtrace_internal_latency(PG_FUNCTION_ARGS)
     SRF_RETURN_DONE(funcctx);
 }
 
+typedef struct QueryStatsSnapshot
+{
+    QueryStats *entries;
+    char *texts;            /* count * pgtrace_max_query_text_len bytes */
+} QueryStatsSnapshot;
+
 PG_FUNCTION_INFO_V1(pgtrace_internal_query_stats);
 
 PGDLLEXPORT Datum pgtrace_internal_query_stats(PG_FUNCTION_ARGS)
 {
     FuncCallContext *funcctx;
-    QueryStats *snapshot;
-    uint64 *num_entries_ptr;
+    QueryStatsSnapshot *snapshot;
 
     if (SRF_IS_FIRSTCALL())
     {
@@ -200,44 +205,57 @@ PGDLLEXPORT Datum pgtrace_internal_query_stats(PG_FUNCTION_ARGS)
         funcctx->tuple_desc = BlessTupleDesc(tupdesc);
 
         count = 0;
-        snapshot = palloc0(PGTRACE_MAX_QUERIES * sizeof(QueryStats));
+        snapshot = palloc0(sizeof(QueryStatsSnapshot));
 
         if (pgtrace_query_hash)
         {
-            LWLockPadded *lock = GetNamedLWLockTranche("pgtrace_query_hash");
-            LWLockAcquire(&lock->lock, LW_SHARED);
+            LWLock *lock = &GetNamedLWLockTranche("pgtrace_query_hash")->lock;
+            Size text_len = (Size)pgtrace_max_query_text_len;
+            uint64 capacity;
+            uint32 table_size = pgtrace_hash_table_size();
 
-            for (i = 0, j = 0; i < PGTRACE_HASH_TABLE_SIZE && j < PGTRACE_MAX_QUERIES; i++)
+            /* Size the snapshot first: no palloc while holding the lock. Entries added
+             * between the two lock acquisitions are simply not in this snapshot. */
+            capacity = pgtrace_hash_count();
+            snapshot->entries = MemoryContextAllocHuge(CurrentMemoryContext,
+                                                       Max(capacity, 1) * sizeof(QueryStats));
+            snapshot->texts = MemoryContextAllocHuge(CurrentMemoryContext,
+                                                     Max(capacity, 1) * text_len);
+
+            LWLockAcquire(lock, LW_SHARED);
+
+            for (i = 0, j = 0; i < table_size && j < capacity; i++)
             {
-                QueryStats *entry = &pgtrace_query_hash->entries[i];
+                QueryStats *entry = pgtrace_hash_entry((uint32)i);
                 if (entry->valid)
                 {
-                    memcpy(&snapshot[j], entry, sizeof(QueryStats));
+                    memcpy(&snapshot->entries[j], entry, sizeof(QueryStats));
+                    strlcpy(snapshot->texts + j * text_len,
+                            pgtrace_hash_entry_text((uint32)i), text_len);
                     j++;
                     count++;
                 }
             }
 
-            LWLockRelease(&lock->lock);
+            LWLockRelease(lock);
         }
 
         funcctx->user_fctx = snapshot;
-        num_entries_ptr = palloc(sizeof(uint64));
-        *num_entries_ptr = count;
         funcctx->max_calls = count;
-        funcctx->attinmeta = (AttInMetadata *)num_entries_ptr;
         MemoryContextSwitchTo(oldcontext);
     }
 
     funcctx = SRF_PERCALL_SETUP();
-    snapshot = (QueryStats *)funcctx->user_fctx;
+    snapshot = (QueryStatsSnapshot *)funcctx->user_fctx;
 
     if (funcctx->call_cntr < funcctx->max_calls)
     {
-        Datum values[19];
-        bool nulls[19] = {false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false};
+        Datum values[20];
+        bool nulls[20] = {0};
         HeapTuple tuple;
-        QueryStats *entry = &snapshot[funcctx->call_cntr];
+        QueryStats *entry = &snapshot->entries[funcctx->call_cntr];
+        const char *query_text = snapshot->texts +
+                                 funcctx->call_cntr * (Size)pgtrace_max_query_text_len;
         double avg_time_ms;
         double scan_ratio;
         double p95_ms = 0.0;
@@ -288,6 +306,10 @@ PGDLLEXPORT Datum pgtrace_internal_query_stats(PG_FUNCTION_ARGS)
         values[17] = Float8GetDatum(p95_ms);
         values[18] = Float8GetDatum(p99_ms);
 
+        oldcxt = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
+        values[19] = PointerGetDatum(cstring_to_text(query_text));
+        MemoryContextSwitchTo(oldcxt);
+
         tuple = heap_form_tuple(funcctx->tuple_desc, values, nulls);
         SRF_RETURN_NEXT(funcctx, HeapTupleGetDatum(tuple));
     }
@@ -311,13 +333,44 @@ PGDLLEXPORT Datum pgtrace_reset(PG_FUNCTION_ARGS)
     PG_RETURN_VOID();
 }
 
+/*
+ * Snapshot of another store plus the hash table's text for each row (NULL when the
+ * fingerprint is no longer in the hash table).
+ */
+typedef struct TextedSnapshot
+{
+    void *entries;
+    char **texts;
+} TextedSnapshot;
+
+/*
+ * Must be called after the store's own lock is released: it takes the hash lock once
+ * per row (never nest pgtrace locks).
+ */
+static char **
+lookup_texts(const uint64 *fingerprints, uint32 count)
+{
+    char **texts = palloc0(Max(count, 1) * sizeof(char *));
+    char *buf = palloc(pgtrace_max_query_text_len);
+    uint32 k;
+
+    for (k = 0; k < count; k++)
+    {
+        if (pgtrace_hash_lookup_text(fingerprints[k], buf, pgtrace_max_query_text_len))
+            texts[k] = pstrdup(buf);
+    }
+
+    pfree(buf);
+    return texts;
+}
+
 PG_FUNCTION_INFO_V1(pgtrace_internal_failing_queries);
 
 PGDLLEXPORT Datum pgtrace_internal_failing_queries(PG_FUNCTION_ARGS)
 {
     FuncCallContext *funcctx;
+    TextedSnapshot *state;
     ErrorTrackEntry *snapshot;
-    uint32 *num_entries_ptr;
 
     if (SRF_IS_FIRSTCALL())
     {
@@ -357,22 +410,33 @@ PGDLLEXPORT Datum pgtrace_internal_failing_queries(PG_FUNCTION_ARGS)
             LWLockRelease(&lock->lock);
         }
 
-        funcctx->user_fctx = snapshot;
-        num_entries_ptr = palloc(sizeof(uint32));
-        *num_entries_ptr = count;
+        /* Fingerprint -> text lookups only after this store's lock is released. */
+        {
+            uint64 *fps = palloc(Max(count, 1) * sizeof(uint64));
+
+            for (i = 0; i < count; i++)
+                fps[i] = snapshot[i].fingerprint;
+            state = palloc(sizeof(TextedSnapshot));
+            state->entries = snapshot;
+            state->texts = lookup_texts(fps, count);
+            pfree(fps);
+        }
+
+        funcctx->user_fctx = state;
         funcctx->max_calls = count;
-        funcctx->attinmeta = (AttInMetadata *)num_entries_ptr;
 
         MemoryContextSwitchTo(oldcontext);
     }
 
     funcctx = SRF_PERCALL_SETUP();
-    snapshot = (ErrorTrackEntry *)funcctx->user_fctx;
+    state = (TextedSnapshot *)funcctx->user_fctx;
+    snapshot = (ErrorTrackEntry *)state->entries;
 
     if (funcctx->call_cntr < funcctx->max_calls)
     {
-        Datum values[4];
-        bool nulls[4] = {false, false, false, false};
+        Datum values[5];
+        bool nulls[5] = {0};
+        char *query_text = state->texts[funcctx->call_cntr];
         HeapTuple tuple;
         ErrorTrackEntry *entry = &snapshot[funcctx->call_cntr];
         char sqlstate_str[6];
@@ -399,6 +463,15 @@ PGDLLEXPORT Datum pgtrace_internal_failing_queries(PG_FUNCTION_ARGS)
         values[2] = UInt64GetDatum(entry->error_count);
         values[3] = TimestampTzGetDatum(entry->last_error_at);
 
+        if (query_text)
+        {
+            oldcxt = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
+            values[4] = PointerGetDatum(cstring_to_text(query_text));
+            MemoryContextSwitchTo(oldcxt);
+        }
+        else
+            nulls[4] = true;
+
         tuple = heap_form_tuple(funcctx->tuple_desc, values, nulls);
         SRF_RETURN_NEXT(funcctx, HeapTupleGetDatum(tuple));
     }
@@ -411,8 +484,8 @@ PG_FUNCTION_INFO_V1(pgtrace_internal_slow_queries);
 PGDLLEXPORT Datum pgtrace_internal_slow_queries(PG_FUNCTION_ARGS)
 {
     FuncCallContext *funcctx;
+    TextedSnapshot *state;
     SlowQueryEntry *snapshot;
-    uint32 *num_entries_ptr;
 
     if (SRF_IS_FIRSTCALL())
     {
@@ -452,22 +525,33 @@ PGDLLEXPORT Datum pgtrace_internal_slow_queries(PG_FUNCTION_ARGS)
             LWLockRelease(&lock->lock);
         }
 
-        funcctx->user_fctx = snapshot;
-        num_entries_ptr = palloc(sizeof(uint32));
-        *num_entries_ptr = count;
+        /* Fingerprint -> text lookups only after this store's lock is released. */
+        {
+            uint64 *fps = palloc(Max(count, 1) * sizeof(uint64));
+
+            for (i = 0; i < count; i++)
+                fps[i] = snapshot[i].fingerprint;
+            state = palloc(sizeof(TextedSnapshot));
+            state->entries = snapshot;
+            state->texts = lookup_texts(fps, count);
+            pfree(fps);
+        }
+
+        funcctx->user_fctx = state;
         funcctx->max_calls = count;
-        funcctx->attinmeta = (AttInMetadata *)num_entries_ptr;
 
         MemoryContextSwitchTo(oldcontext);
     }
 
     funcctx = SRF_PERCALL_SETUP();
-    snapshot = (SlowQueryEntry *)funcctx->user_fctx;
+    state = (TextedSnapshot *)funcctx->user_fctx;
+    snapshot = (SlowQueryEntry *)state->entries;
 
     if (funcctx->call_cntr < funcctx->max_calls)
     {
-        Datum values[6];
-        bool nulls[6] = {false, false, false, false, false, false};
+        Datum values[7];
+        bool nulls[7] = {0};
+        char *query_text = state->texts[funcctx->call_cntr];
         HeapTuple tuple;
         SlowQueryEntry *entry = &snapshot[funcctx->call_cntr];
         MemoryContext oldcxt;
@@ -482,6 +566,15 @@ PGDLLEXPORT Datum pgtrace_internal_slow_queries(PG_FUNCTION_ARGS)
         MemoryContextSwitchTo(oldcxt);
 
         values[5] = Int64GetDatum(entry->rows_processed);
+
+        if (query_text)
+        {
+            oldcxt = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
+            values[6] = PointerGetDatum(cstring_to_text(query_text));
+            MemoryContextSwitchTo(oldcxt);
+        }
+        else
+            nulls[6] = true;
 
         tuple = heap_form_tuple(funcctx->tuple_desc, values, nulls);
         SRF_RETURN_NEXT(funcctx, HeapTupleGetDatum(tuple));

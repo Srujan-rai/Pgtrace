@@ -17,16 +17,66 @@ static int executor_depth = 0;
 static TimestampTz start_times[PGTRACE_MAX_EXECUTOR_DEPTH];
 static uint64 fingerprints[PGTRACE_MAX_EXECUTOR_DEPTH];
 
+/*
+ * The text of this statement alone: sourceText may hold several statements (a
+ * multi-statement simple query, a function body), so clip it to the statement's
+ * location when the planner recorded one. Returns a palloc'd string or NULL.
+ */
+static char *
+pgtrace_statement_text(QueryDesc *qd)
+{
+    const char *src = qd->sourceText;
+    int loc = 0;
+    int len;
+    int srclen;
+
+    if (!src)
+        return NULL;
+
+    srclen = (int)strlen(src);
+    len = srclen;
+    if (qd->plannedstmt && qd->plannedstmt->stmt_location >= 0 &&
+        qd->plannedstmt->stmt_location <= srclen)
+    {
+        loc = qd->plannedstmt->stmt_location;
+        len = qd->plannedstmt->stmt_len;
+        if (len <= 0 || len > srclen - loc)
+            len = srclen - loc;
+    }
+
+    return pnstrdup(src + loc, len);
+}
+
+/*
+ * Identity of a query: the core's queryId when it was computed (EnableQueryId() in
+ * _PG_init makes that the default), else a fingerprint of the normalized text.
+ */
+uint64
+pgtrace_query_identity(QueryDesc *qd)
+{
+    uint64 id = 0;
+    char *text;
+
+    if (qd->plannedstmt)
+        id = (uint64)qd->plannedstmt->queryId;
+    if (id != 0)
+        return id;
+
+    text = pgtrace_statement_text(qd);
+    if (!text)
+        return 0;
+    id = pgtrace_compute_fingerprint(text);
+    pfree(text);
+    return id;
+}
+
 static void
 pgtrace_ExecutorStart(QueryDesc *queryDesc, int eflags)
 {
     if (executor_depth < PGTRACE_MAX_EXECUTOR_DEPTH)
     {
         start_times[executor_depth] = GetCurrentTimestamp();
-        if (queryDesc->sourceText)
-            fingerprints[executor_depth] = pgtrace_compute_fingerprint(queryDesc->sourceText);
-        else
-            fingerprints[executor_depth] = 0;
+        fingerprints[executor_depth] = pgtrace_query_identity(queryDesc);
         pgtrace_set_current_fingerprint(fingerprints[executor_depth]);
     }
     executor_depth++;
@@ -103,9 +153,18 @@ pgtrace_ExecutorEnd(QueryDesc *queryDesc)
             }
         }
 
-        pgtrace_hash_record(fp, (double)ms, false,
-                            app_name, user_name, db_name, req_id,
-                            rows_scanned, rows_returned);
+        {
+            char *stmt = pgtrace_statement_text(queryDesc);
+            char *norm_text = stmt ? pgtrace_normalize_query(stmt) : NULL;
+
+            pgtrace_hash_record(fp, norm_text, (double)ms,
+                                app_name, user_name, db_name, req_id,
+                                rows_scanned, rows_returned);
+            if (norm_text)
+                pfree(norm_text);
+            if (stmt)
+                pfree(stmt);
+        }
 
         if (ms > pgtrace_slow_query_ms)
         {

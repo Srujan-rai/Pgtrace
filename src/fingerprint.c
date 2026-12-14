@@ -3,6 +3,13 @@
 #include <utils/builtins.h>
 #include "fingerprint.h"
 
+static inline bool
+is_ident_char(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '$';
+}
+
 char *
 pgtrace_normalize_query(const char *query_text)
 {
@@ -46,6 +53,14 @@ pgtrace_normalize_query(const char *query_text)
 
         if (isdigit((unsigned char)c))
         {
+            /* Digits continuing an identifier or parameter (t1, c2, $1) are kept. */
+            if (!in_number && dst > normalized && is_ident_char(*(dst - 1)))
+            {
+                *dst++ = c;
+                prev_space = false;
+                src++;
+                continue;
+            }
             if (!in_number)
             {
                 *dst++ = '?';
@@ -71,7 +86,7 @@ pgtrace_normalize_query(const char *query_text)
             continue;
         }
 
-        *dst++ = tolower((unsigned char)c);
+        *dst++ = pg_ascii_tolower((unsigned char)c);
         prev_space = false;
         src++;
     }

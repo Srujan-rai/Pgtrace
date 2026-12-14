@@ -2,6 +2,7 @@
 
 #include <postgres.h>
 #include <utils/timestamp.h>
+#include <storage/lwlock.h>
 
 #define PGTRACE_REQUEST_ID_LEN 64
 #define PGTRACE_LATENCY_BUCKETS 100
@@ -31,27 +32,39 @@ typedef struct QueryStats
     double latency_samples[PGTRACE_LATENCY_BUCKETS];
     uint32 sample_pos;
     uint32 sample_count;
+
+    double sum_avg_contrib; /* this entry's current avg, as counted in baseline_sum (Task 4) */
 } QueryStats;
 
-#define PGTRACE_MAX_QUERIES 10000
-#define PGTRACE_HASH_TABLE_SIZE (PGTRACE_MAX_QUERIES * 2)
-
+/*
+ * Shared-memory layout (sizes come from PGC_POSTMASTER GUCs, see guc.c):
+ *   PgTraceQueryHash header
+ *   QueryStats entries[2 * pgtrace_max_queries]          (at MAXALIGN(sizeof header))
+ *   char text[2 * pgtrace_max_queries][pgtrace_max_query_text_len]
+ * Each backend derives its own pointers to entries/texts from the base address;
+ * no pointers are stored in shared memory.
+ */
 typedef struct PgTraceQueryHash
 {
-    QueryStats entries[PGTRACE_HASH_TABLE_SIZE];
     uint64 num_entries;
     uint64 collisions;
+    uint64 dropped;         /* inserts refused because the table was full */
+    double baseline_sum;    /* sum of entries' sum_avg_contrib (Task 4) */
+    uint64 baseline_count;  /* number of entries contributing to baseline_sum */
 } PgTraceQueryHash;
 
 extern PgTraceQueryHash *pgtrace_query_hash;
 
-void pgtrace_hash_init(void);
+Size pgtrace_hash_shmem_size(void);
 void pgtrace_hash_request_shmem(void);
 void pgtrace_hash_startup(void);
-void pgtrace_hash_record(uint64 fingerprint, double duration_ms, bool failed,
+void pgtrace_hash_record(uint64 fingerprint, const char *norm_text, double duration_ms,
                          const char *app_name, const char *user_name, const char *db_name,
                          const char *req_id, uint64 rows_scanned, uint64 rows_returned);
-QueryStats *pgtrace_hash_get(uint64 fingerprint);
+uint32 pgtrace_hash_table_size(void);
+QueryStats *pgtrace_hash_entry(uint32 slot);
+const char *pgtrace_hash_entry_text(uint32 slot);
+bool pgtrace_hash_lookup_text(uint64 fingerprint, char *buf, Size buflen);
 uint64 pgtrace_hash_count(void);
 void pgtrace_hash_reset(void);
 double pgtrace_hash_get_baseline_latency(void);
