@@ -1,6 +1,6 @@
 # PgTrace Roadmap
 
-Goal: from a solid observability extension (v0.5) to the Postgres extension that tells you **which queries don't belong** — useful for adoption, a conference talk, and credibility. Each release goes through design → plan → build → review, keeps the PG 15–18 CI matrix green, stays under 5% pgbench overhead, and never stores literal values from SQL.
+Goal: from a solid observability extension (v0.5) to the Postgres extension that tells you **which queries don't belong** — useful for adoption, a conference talk, and credibility. Each release goes through design → plan → build → review, keeps the PG 15–18 CI matrix green, aims for under 5% pgbench overhead (currently 3–8% measured, see below), and never stores literal values from SQL.
 
 ## v0.4 — Solid foundation (done)
 
@@ -11,6 +11,11 @@ Correct metrics, readable query text (pg_stat_statements-compatible queryid), te
 - Persist the query table to disk on shutdown and periodically; reload on startup (pg_stat_statements-style dump file).
 - Evict least-used entries when full instead of dropping new queries.
 - **Done when:** restart Postgres → stats and "known queries" are still there.
+
+## v0.5.x — Cheaper per-query path
+
+- Measured overhead is 3–8% (8.4% on a fast host), above the 5% target. Cut the per-query cost: avoid the exclusive stats-table lock on every query (e.g. per-entry spinlocks with a shared table lock, as pg_stat_statements does), skip work when nothing changed.
+- **Done when:** `bench/overhead.sh` median overhead under 5% on the fast host.
 
 ## v0.6 — Learn what's normal (core differentiator)
 

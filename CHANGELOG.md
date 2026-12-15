@@ -17,6 +17,7 @@ All notable changes to this project will be documented in this file.
 - When the table is full, the least-used entries (about 5%, lowest calls, ties oldest) are evicted instead of dropping new queries. A query whose first execution fails with a full table evicts one entry, so it still gets a row; `dropped_queries` stays 0.
 - `pgtrace_reset()` no longer clears the known-query set.
 - Uses one background worker slot (`max_worker_processes`).
+- README overhead section now reports both measurements (2.8% and 8.4%) instead of claiming under 5%; reducing per-query cost is on the roadmap.
 
 ## [0.4.0] - 2026-12-14
 

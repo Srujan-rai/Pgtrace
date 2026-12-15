@@ -165,7 +165,14 @@ Shared memory for query text is `2 x max_queries x max_query_text_len` bytes: ab
 
 ## Overhead
 
-On an 8-core, 14 GB shared machine (5 interleaved runs after warm-up, `pgbench -S -c 8 -j 4 -T 60`, scale 20), the median was 52,909 TPS without and 51,405 TPS with PgTrace: a median difference of 2.8%, under our 5% budget. Run-to-run spread was about 14%, so do not read 2.8% as a precise figure. Reproduce:
+Measured with `bench/overhead.sh` (`pgbench -S -c 8 -j 4 -T 60`, scale 20, interleaved runs after warm-up), read-only pgbench slows by **roughly 3–8%** with PgTrace loaded:
+
+| Run | Without | With | Difference |
+|---|---|---|---|
+| v0.4, 5 runs, 8-core 14 GB shared machine | 52,909 TPS | 51,405 TPS | 2.8% |
+| v0.5, 3 runs, same script, faster host | 76,408 TPS | 69,967 TPS | 8.4% |
+
+Run-to-run spread is large (about 14% in the first measurement), and the faster the host, the bigger the relative cost of the per-query work (an exclusive lock on the stats table for every query). Our target is under 5%; cutting the per-query cost is on the roadmap. Measure on your own hardware before relying on either number. Reproduce:
 
 ```bash
 RUNS=5 bench/overhead.sh   # requires docker; RUNS=5 matches the measurement above (script default is 3)
