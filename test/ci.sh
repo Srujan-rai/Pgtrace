@@ -3,11 +3,15 @@
 set -eu
 PGVER="$1"
 
-# Hand files created by root back to the host user on exit (no root-owned junk).
+# Hand the regression output back to the host user when running via test/run.sh.
 cleanup() {
     if [ -n "${HOST_UID:-}" ]; then
         make clean >/dev/null 2>&1 || true
-        chown -R "$HOST_UID:${HOST_GID:-$HOST_UID}" . 2>/dev/null || true
+        for output in test/results test/regression.diffs test/regression.out; do
+            if [ -e "$output" ]; then
+                chown -R "$HOST_UID:${HOST_GID:-$HOST_UID}" "$output" || true
+            fi
+        done
     fi
 }
 trap cleanup EXIT
