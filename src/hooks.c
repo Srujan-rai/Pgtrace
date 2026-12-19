@@ -465,8 +465,12 @@ pgtrace_scan_walker(PlanState *ps, void *context)
             sc->found = true;
             if (ps->instrument)
             {
-                InstrEndLoop(ps->instrument);
-                sc->tuples += ps->instrument->ntuples + ps->instrument->nfiltered1;
+                const Instrumentation *instr = ps->instrument;
+
+                /* Completed loops plus the current one. Leave the live node's
+                 * counters intact for EXPLAIN and other executor hooks. */
+                sc->tuples += instr->ntuples + instr->tuplecount +
+                              instr->nfiltered1 + instr->nfiltered2;
             }
             break;
         default:
@@ -516,7 +520,14 @@ pgtrace_ExecutorEnd(QueryDesc *queryDesc)
         pgtrace_clip_copy(user_name, sizeof(user_name), GetUserNameFromId(GetUserId(), false));
         pgtrace_clip_copy(db_name, sizeof(db_name), get_database_name(MyDatabaseId));
         pgtrace_clip_copy(req_id, sizeof(req_id), pgtrace_request_id);
-        rows_returned = (queryDesc->estate && queryDesc->estate->es_processed) ? queryDesc->estate->es_processed : 0;
+        /* A cursor can run the executor several times before ExecutorEnd.
+         * es_processed only describes the last fetch, which can even be empty. */
+#if PG_VERSION_NUM >= 160000
+        rows_returned = queryDesc->estate->es_total_processed;
+#else
+        rows_returned = queryDesc->totaltime ? (int64) queryDesc->totaltime->ntuples :
+                                               queryDesc->estate->es_processed;
+#endif
 
         rows_scanned = rows_returned;
         if (queryDesc->planstate)
@@ -528,21 +539,15 @@ pgtrace_ExecutorEnd(QueryDesc *queryDesc)
                 rows_scanned = (int64) sc.tuples;
         }
 
-        /* Text from the parse cache, copied before the hash lock is taken; used only
-         * if this creates the shared entry. Absent (evicted, or queryId == 0): empty
-         * text, never the raw statement. */
+        /* Recording can use the cached text directly. Neither call runs the parser. */
         {
             const char *cached = parse_cache_lookup(fp);
-            char *text = cached ? pstrdup(cached) : NULL;
-
             /* Known lock is taken and released before the hash lock. */
             bool is_new = pgtrace_known_note(fp);
 
-            pgtrace_hash_record(fp, text, ms,
+            pgtrace_hash_record(fp, cached, ms,
                                 app_name, user_name, db_name, req_id,
                                 rows_scanned, rows_returned, is_new);
-            if (text)
-                pfree(text);
         }
 
         if (ms > pgtrace_slow_query_ms)
@@ -568,6 +573,9 @@ pgtrace_ExecutorEnd(QueryDesc *queryDesc)
                 break;
             case CMD_DELETE:
                 op_type = AUDIT_DELETE;
+                break;
+            case CMD_MERGE:
+                op_type = AUDIT_MERGE;
                 break;
             default:
                 op_type = AUDIT_UNKNOWN;
@@ -610,6 +618,9 @@ void pgtrace_init_hooks(void)
 
 void pgtrace_remove_hooks(void)
 {
+    UnregisterXactCallback(pgtrace_xact_callback, NULL);
+    UnregisterSubXactCallback(pgtrace_subxact_callback, NULL);
+
     ExecutorStart_hook = prev_ExecutorStart;
     ExecutorRun_hook = prev_ExecutorRun;
     ExecutorFinish_hook = prev_ExecutorFinish;

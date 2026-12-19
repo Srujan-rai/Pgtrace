@@ -32,7 +32,7 @@
 #include "normalize.h"
 
 static void fill_in_constant_lengths(JumbleState *jstate, const char *query,
-                                     int query_loc);
+                                     int query_loc, int query_len);
 static int comp_location(const void *a, const void *b);
 
 /*
@@ -67,7 +67,7 @@ pgtrace_generate_normalized_query(JumbleState *jstate, const char *query,
      * Get constants' lengths (core system only gives us locations).  Note
      * this also ensures the items are sorted by location.
      */
-    fill_in_constant_lengths(jstate, query, query_loc);
+    fill_in_constant_lengths(jstate, query, query_loc, query_len);
 
     for (i = 0; i < jstate->clocations_count; i++)
     {
@@ -138,13 +138,15 @@ pgtrace_generate_normalized_query(JumbleState *jstate, const char *query,
  * numeric constant.
  */
 static void
-fill_in_constant_lengths(JumbleState *jstate, const char *query, int query_loc)
+fill_in_constant_lengths(JumbleState *jstate, const char *query, int query_loc,
+                         int query_len)
 {
     LocationLen *locs;
     core_yyscan_t yyscanner;
     core_yy_extra_type yyextra;
     core_YYSTYPE yylval;
     YYLTYPE yylloc;
+    char *statement = NULL;
 #if PG_VERSION_NUM < 180000
     int last_loc = -1;
 #endif
@@ -159,8 +161,14 @@ fill_in_constant_lengths(JumbleState *jstate, const char *query, int query_loc)
               sizeof(LocationLen), comp_location);
     locs = jstate->clocations;
 
-    /* initialize the flex scanner --- should match raw_parser() */
-    yyscanner = scanner_init(query, &yyextra, &ScanKeywords, ScanKeywordTokens);
+    /* scanner_init copies its entire NUL-terminated input. With a batch of
+     * statements, give it just this statement instead of each successive tail. */
+    if (query[query_len] != '\0' && query[query_len + 1] != '\0')
+        statement = pnstrdup(query, query_len);
+    yyscanner = scanner_init(statement ? statement : query, &yyextra,
+                             &ScanKeywords, ScanKeywordTokens);
+    if (statement)
+        pfree(statement);
 
     /* we don't want to re-emit any escape string warnings */
     yyextra.escape_string_warning = false;

@@ -1,0 +1,13 @@
+-- Fill the 1000-entry known set using distinct pairs of column references.
+\set ECHO none
+-- Keep the reset and the checks from adding misses of their own.
+SET pgtrace.enabled = off;
+SELECT known_queries = 1000 AND known_dropped > 0 FROM pgtrace_metrics;
+t
+SELECT pgtrace_reset() IS NOT NULL;
+t
+SELECT known_queries = 1000 AND known_dropped = 0 FROM pgtrace_metrics;
+t
+SELECT pgtrace_reset_known() IS NOT NULL;
+t
+RESET pgtrace.enabled;

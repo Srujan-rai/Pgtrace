@@ -22,14 +22,25 @@ trap 'exit 130' INT TERM
 
 die() { echo "overhead.sh: $*" >&2; exit 1; }
 
+[[ $RUNS =~ ^[1-9][0-9]*$ ]] || die "RUNS must be a positive integer"
+[[ $DUR =~ ^[1-9][0-9]*$ ]] || die "DUR must be a positive integer in seconds"
+
 docker build -q -t "$IMG" . >/dev/null
 
 # $1 = name, rest = extra postgres args. Prints container id.
 start() {
   local name=$1; shift
-  local cid
-  cid=$(docker run -d --label "$LABEL" --name "pgtrace-bench-$$-$name" -e POSTGRES_PASSWORD=bench "$IMG" postgres "$@")
-  until docker exec "$cid" pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; do sleep 1; done
+  local cid deadline
+  cid=$(docker run -d --label "$LABEL" --name "pgtrace-bench-$$-$name" -e POSTGRES_PASSWORD=bench "$IMG" postgres "$@") \
+    || die "could not start $name container"
+  deadline=$((SECONDS + 120))
+  until docker exec "$cid" pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; do
+    if (( SECONDS >= deadline )) || [[ $(docker inspect -f '{{.State.Running}}' "$cid") != true ]]; then
+      docker logs --tail 20 "$cid" >&2
+      die "$name failed to become ready"
+    fi
+    sleep 1
+  done
   docker exec "$cid" pgbench -U postgres -h 127.0.0.1 -i -s 20 -q postgres >/dev/null \
     || die "pgbench -i failed in $name"
   echo "$cid"
@@ -47,8 +58,10 @@ bench_once() {
 
 stats() { # label, values... -> stderr "label min=.. median=.. max=.."; stdout median
   local label=$1; shift
-  printf '%s\n' "$@" | sort -n | awk -v l="$label" '{a[NR]=$1} END{m=a[int((NR+1)/2)];
-    printf "%s min=%s median=%s max=%s\n", l, a[1], m, a[NR] > "/dev/stderr"; print m}'
+  printf '%s\n' "$@" | sort -n | awk -v l="$label" '{a[NR]=$1} END{
+    m = NR % 2 ? a[(NR+1)/2] : (a[NR/2] + a[NR/2+1]) / 2
+    printf "%s min=%s median=%.6f max=%s\n", l, a[1], m, a[NR] > "/dev/stderr"
+    printf "%.6f\n", m}'
 }
 
 B=$(start baseline)

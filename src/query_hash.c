@@ -1,5 +1,4 @@
 #include <postgres.h>
-#include <mb/pg_wchar.h>
 #include <storage/shmem.h>
 #include <storage/lwlock.h>
 #include <utils/timestamp.h>
@@ -12,6 +11,7 @@ PgTraceQueryHash *pgtrace_query_hash = NULL;
 static QueryStats *hash_entries = NULL;
 static char *hash_texts = NULL;
 static uint32 hash_table_size = 0;
+static LWLock *query_hash_lock = NULL;
 
 static Size
 hash_header_size(void)
@@ -60,12 +60,13 @@ void pgtrace_hash_startup(void)
     hash_table_size = (uint32)(2 * pgtrace_max_queries);
     hash_entries = (QueryStats *)((char *)pgtrace_query_hash + hash_header_size());
     hash_texts = (char *)hash_entries + hash_entries_size();
+    query_hash_lock = &GetNamedLWLockTranche("pgtrace_query_hash")->lock;
 }
 
 static LWLock *
 hash_lock(void)
 {
-    return &GetNamedLWLockTranche("pgtrace_query_hash")->lock;
+    return query_hash_lock;
 }
 
 uint32
@@ -279,8 +280,7 @@ evict_one_locked(void)
  * a probe for a missing key always ends at an invalid slot.
  */
 static QueryStats *
-find_or_create_entry(uint64 fingerprint, const char *norm_text, int text_len,
-                     bool allow_evict)
+find_or_create_entry(uint64 fingerprint, const char *norm_text, bool allow_evict)
 {
     uint32 bucket = hash_bucket(fingerprint);
     uint32 i;
@@ -327,9 +327,7 @@ find_or_create_entry(uint64 fingerprint, const char *norm_text, int text_len,
             pgtrace_query_hash->num_entries++;
 
             text = (char *)pgtrace_hash_entry_text(idx);
-            if (text_len > 0)
-                memcpy(text, norm_text, text_len);
-            text[text_len] = '\0';
+            strlcpy(text, norm_text ? norm_text : "", pgtrace_max_query_text_len);
 
             if (i > 0)
                 pgtrace_query_hash->collisions++;
@@ -338,7 +336,15 @@ find_or_create_entry(uint64 fingerprint, const char *norm_text, int text_len,
         }
 
         if (entry->fingerprint == fingerprint)
+        {
+            /* The parse cache clips text on character boundaries. Copy it only
+             * when the first execution had no cached text for this entry. */
+            char *text = (char *)pgtrace_hash_entry_text(idx);
+
+            if (text[0] == '\0' && norm_text)
+                strlcpy(text, norm_text, pgtrace_max_query_text_len);
             return entry;
+        }
     }
 
     pgtrace_query_hash->dropped++;
@@ -346,15 +352,6 @@ find_or_create_entry(uint64 fingerprint, const char *norm_text, int text_len,
 }
 
 static double pgtrace_hash_get_baseline_latency_locked(void);
-
-/* Byte length of text once clipped to the slot size on a character boundary. */
-static int
-clipped_text_len(const char *text)
-{
-    if (!text)
-        return 0;
-    return pg_mbcliplen(text, (int)strlen(text), pgtrace_max_query_text_len - 1);
-}
 
 void pgtrace_hash_record(uint64 fingerprint, const char *norm_text, double duration_ms,
                          const char *app_name, const char *user_name, const char *db_name,
@@ -364,14 +361,10 @@ void pgtrace_hash_record(uint64 fingerprint, const char *norm_text, double durat
     QueryStats *entry;
     double baseline_latency = 0.0;
     bool is_first_call;
-    int text_len;
     LWLock *lock;
 
     if (!pgtrace_query_hash)
         return;
-
-    /* Clip before locking so a multibyte character is never split. */
-    text_len = clipped_text_len(norm_text);
 
     lock = hash_lock();
     LWLockAcquire(lock, LW_EXCLUSIVE);
@@ -379,23 +372,10 @@ void pgtrace_hash_record(uint64 fingerprint, const char *norm_text, double durat
     /* O(1): maintained incrementally below; excludes this call's contribution. */
     baseline_latency = pgtrace_hash_get_baseline_latency_locked();
 
-    entry = find_or_create_entry(fingerprint, norm_text, text_len, true);
+    entry = find_or_create_entry(fingerprint, norm_text, true);
     if (entry)
     {
         double new_avg;
-
-        /* Fill in text left empty at creation (cache eviction, or first executed by
-         * a backend that never parsed it). text_len was clipped before locking. */
-        if (text_len > 0)
-        {
-            char *text = (char *)pgtrace_hash_entry_text((uint32)(entry - hash_entries));
-
-            if (text[0] == '\0')
-            {
-                memcpy(text, norm_text, text_len);
-                text[text_len] = '\0';
-            }
-        }
 
         is_first_call = (entry->calls == 0);
         if (is_first_call)
@@ -457,32 +437,18 @@ pgtrace_hash_record_error(uint64 fingerprint, const char *norm_text, bool is_new
 {
     LWLock *lock;
     QueryStats *entry;
-    int text_len;
 
     if (!pgtrace_query_hash || fingerprint == 0)
         return;
 
-    text_len = clipped_text_len(norm_text);
-
     lock = hash_lock();
     LWLockAcquire(lock, LW_EXCLUSIVE);
-    entry = find_or_create_entry(fingerprint, norm_text, text_len, false);
+    entry = find_or_create_entry(fingerprint, norm_text, false);
     if (entry)
     {
         entry->errors++;
-        if (is_new)
-            entry->is_new = true;
+        entry->is_new = is_new;
         entry->last_seen = GetCurrentTimestamp();
-        if (text_len > 0)
-        {
-            char *text = (char *)pgtrace_hash_entry_text((uint32)(entry - hash_entries));
-
-            if (text[0] == '\0')
-            {
-                memcpy(text, norm_text, text_len);
-                text[text_len] = '\0';
-            }
-        }
     }
     LWLockRelease(lock);
 }
@@ -611,62 +577,60 @@ pgtrace_hash_evicted(void)
 }
 
 /*
- * Copies up to max valid entries into out and their texts into texts (max slots of
- * pgtrace_max_query_text_len bytes each, NUL-terminated), under the shared lock.
- * Sets *n to the number copied. For the dump file: the caller does its I/O after this
- * returns, never under the lock. With nowait, returns false (copying nothing) if the
- * lock is not immediately free: the postmaster has no PGPROC and must never wait.
+ * Take one consistent snapshot for the saver. Allocate only for live entries
+ * while holding the lock, so concurrent inserts cannot outgrow the buffers.
+ * Use malloc to allow the postmaster to handle allocation failures without ERROR.
+ * The caller frees both buffers, including on failure.
  */
-static bool
-hash_snapshot(QueryStats *out, char *texts, uint32 max, bool nowait, uint32 *n)
+int
+pgtrace_hash_snapshot(QueryStats **out, char **texts, bool nowait, uint32 *n)
 {
-    LWLock *lock;
+    LWLock *lock = hash_lock();
     Size tlen = (Size)pgtrace_max_query_text_len;
+    uint32 count;
     uint32 i;
 
     *n = 0;
-    if (!pgtrace_query_hash)
-        return true;
-
-    lock = hash_lock();
+    *out = NULL;
+    *texts = NULL;
     if (nowait)
     {
         if (!LWLockConditionalAcquire(lock, LW_SHARED))
-            return false;
+            return EBUSY;
     }
     else
         LWLockAcquire(lock, LW_SHARED);
-    for (i = 0; i < hash_table_size && *n < max; i++)
+
+    count = (uint32)pgtrace_query_hash->num_entries;
+    if (count > 0)
     {
+        *out = malloc((Size)count * sizeof(QueryStats));
+        *texts = malloc((Size)count * tlen);
+        if (*out == NULL || *texts == NULL)
+        {
+            LWLockRelease(lock);
+            return ENOMEM;
+        }
+    }
+    for (i = 0; i < hash_table_size && *n < count; i++)
+    {
+        const char *src;
         char *dst;
+        size_t len;
 
         if (!hash_entries[i].valid)
             continue;
-        memcpy(&out[*n], &hash_entries[i], sizeof(QueryStats));
-        /* Whole slot, then terminate: robust even against a torn slot. */
-        dst = texts + (Size)(*n) * tlen;
-        memcpy(dst, pgtrace_hash_entry_text(i), tlen);
-        dst[tlen - 1] = '\0';
+        memcpy(&(*out)[*n], &hash_entries[i], sizeof(QueryStats));
+        /* Only copy bytes that the saver will write. */
+        src = pgtrace_hash_entry_text(i);
+        dst = *texts + (Size)(*n) * tlen;
+        len = strnlen(src, tlen - 1);
+        memcpy(dst, src, len);
+        dst[len] = '\0';
         (*n)++;
     }
     LWLockRelease(lock);
-
-    return true;
-}
-
-uint32
-pgtrace_hash_snapshot(QueryStats *out, char *texts, uint32 max)
-{
-    uint32 n;
-
-    hash_snapshot(out, texts, max, false, &n);
-    return n;
-}
-
-bool
-pgtrace_hash_snapshot_nowait(QueryStats *out, char *texts, uint32 max, uint32 *n)
-{
-    return hash_snapshot(out, texts, max, true, n);
+    return 0;
 }
 
 /*

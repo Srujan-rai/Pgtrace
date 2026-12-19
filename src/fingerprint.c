@@ -18,6 +18,7 @@ pgtrace_normalize_query(const char *query_text)
     const char *src;
     char *dst;
     bool in_string = false;
+    bool in_identifier = false;
     bool in_number = false;
     bool prev_space = false;
 
@@ -32,6 +33,18 @@ pgtrace_normalize_query(const char *query_text)
     while (*src)
     {
         char c = *src;
+
+        /* Quoted identifiers are case-sensitive. Copy their contents verbatim,
+         * including doubled quotes (the adjacent toggles leave us inside). */
+        if (!in_string && (in_identifier || c == '"'))
+        {
+            if (c == '"')
+                in_identifier = !in_identifier;
+            *dst++ = *src++;
+            in_number = false;
+            prev_space = false;
+            continue;
+        }
 
         if (c == '\'')
         {
