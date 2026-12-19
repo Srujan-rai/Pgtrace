@@ -112,9 +112,15 @@ SELECT is_new, calls, errors FROM pgtrace_query_stats WHERE query LIKE '%err_mar
  t      |     0 |      1
 (1 row)
 
-SELECT known_dropped = 0 AS dropped_ok FROM pgtrace_metrics;
- dropped_ok 
-------------
- t
+-- A repeated failure is known, just like a second successful execution.
+\pset format unaligned
+SELECT 1/(g-g) AS err_marker_known FROM generate_series(1,1) g;
+ERROR:  division by zero
+SELECT is_new, calls, errors FROM pgtrace_query_stats WHERE query LIKE '%err_marker_known%' AND query NOT LIKE '%pgtrace_query_stats%';
+is_new|calls|errors
+f|0|2
 (1 row)
-
+SELECT known_dropped = 0 AS dropped_ok FROM pgtrace_metrics;
+dropped_ok
+t
+(1 row)

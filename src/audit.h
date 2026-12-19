@@ -10,7 +10,8 @@ typedef enum AuditOpType
     AUDIT_UPDATE = 2,
     AUDIT_DELETE = 3,
     AUDIT_DDL = 4,
-    AUDIT_UNKNOWN = 5
+    AUDIT_UNKNOWN = 5,
+    AUDIT_MERGE = 6
 } AuditOpType;
 
 typedef struct AuditEvent

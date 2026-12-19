@@ -189,7 +189,7 @@ A `pg_regress` suite plus a concurrent `pgbench` check run on PostgreSQL 15, 16,
 - A `pgtrace_reset()` or `pgtrace_reset_known()` done after the last save is undone by a crash, because the earlier file is loaded.
 - When the known-query set is full (`known_dropped > 0`), unremembered queries keep showing as new.
 - `pgtrace_failing_queries` holds at most 1000 (query, SQLSTATE) pairs; new pairs beyond that are not recorded (counts for pairs already held keep going up).
-- Errors outside execution (parse, plan) are not attributed to a query.
+- Errors outside execution (parse, plan) are not attributed to a query. If a PL/pgSQL `EXCEPTION` block propagates an unmatched error, the failing statement and its caller can both record it.
 - `query` is empty when `compute_query_id = off`, or when the text was evicted from the per-backend cache (256 statements) for plans run without re-parsing.
 - The anomaly flag compares against a single global baseline; per-query baselines are planned.
 - The audit buffer is bounded and in memory. It is not a compliance audit log; use pgaudit for that.

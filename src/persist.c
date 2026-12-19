@@ -90,8 +90,8 @@ pgtrace_persist_save(void)
     QueryStats *stats = NULL;
     char *texts = NULL;
     KnownEntry *known = NULL;
-    uint32 max_stats = (uint32)pgtrace_max_queries;
-    uint32 max_known = (uint32)pgtrace_max_known_queries;
+    bool nowait = !IsUnderPostmaster;
+    int rc;
     uint32 *order = NULL;
     PersistHeader hdr;
     DumpWriter w;
@@ -99,17 +99,6 @@ pgtrace_persist_save(void)
 
     if (!pgtrace_save || !pgtrace_query_hash || !pgtrace_known)
         return;
-
-    stats = malloc(sizeof(QueryStats) * (Size)max_stats);
-    texts = malloc((Size)max_stats * (Size)pgtrace_max_query_text_len);
-    known = malloc(sizeof(KnownEntry) * (Size)max_known);
-    order = malloc(sizeof(uint32) * (Size)max_stats);
-    if (!stats || !texts || !known || !order)
-    {
-        ereport(LOG,
-                (errmsg("pgtrace: out of memory, not saving \"%s\"", PGTRACE_DUMP_FILE)));
-        goto done;
-    }
 
     memset(&hdr, 0, sizeof(hdr));
     hdr.magic = PGTRACE_DUMP_MAGIC;
@@ -122,27 +111,31 @@ pgtrace_persist_save(void)
      * after an immediate shutdown a killed backend may have left one held, and its
      * data may be torn. Then skip the save and keep the previous file.
      */
-    if (!IsUnderPostmaster)
+    rc = pgtrace_hash_snapshot(&stats, &texts, nowait, &hdr.n_stats);
+    if (rc == 0)
+        rc = pgtrace_known_snapshot(&known, nowait, &hdr.n_known);
+    if (rc == EBUSY)
     {
-        if (!pgtrace_hash_snapshot_nowait(stats, texts, max_stats, &hdr.n_stats) ||
-            !pgtrace_known_snapshot_nowait(known, max_known, &hdr.n_known))
-        {
-            ereport(LOG,
-                    (errmsg("pgtrace: lock held by a terminated process, skipping save of \"%s\"",
-                            PGTRACE_DUMP_FILE)));
-            goto done;
-        }
+        ereport(LOG,
+                (errmsg("pgtrace: lock held by a terminated process, skipping save of \"%s\"",
+                        PGTRACE_DUMP_FILE)));
+        goto done;
     }
-    else
+
+    if (rc == 0 && hdr.n_stats > 0)
+        order = malloc(sizeof(uint32) * (Size)hdr.n_stats);
+    if (rc != 0 || (hdr.n_stats > 0 && order == NULL))
     {
-        hdr.n_stats = pgtrace_hash_snapshot(stats, texts, max_stats);
-        hdr.n_known = pgtrace_known_snapshot(known, max_known);
+        ereport(LOG,
+                (errmsg("pgtrace: out of memory, not saving \"%s\"", PGTRACE_DUMP_FILE)));
+        goto done;
     }
 
     /* Hottest first, so a server restarted with a smaller max_queries keeps them. */
     for (i = 0; i < hdr.n_stats; i++)
         order[i] = i;
-    qsort_arg(order, hdr.n_stats, sizeof(uint32), hotness_cmp, stats);
+    if (hdr.n_stats > 1)
+        qsort_arg(order, hdr.n_stats, sizeof(uint32), hotness_cmp, stats);
 
     snprintf(tmpfile, sizeof(tmpfile), "%s.tmp.%d", PGTRACE_DUMP_FILE, (int)MyProcPid);
     w.f = AllocateFile(tmpfile, PG_BINARY_W);
@@ -399,7 +392,7 @@ pgtrace_persist_load(void)
         {
             /* Changed under us between passes: drop whatever got in. */
             pgtrace_hash_reset();
-            pgtrace_known_reset();
+            pgtrace_known_reset(true);
         }
     }
     FreeFile(f);

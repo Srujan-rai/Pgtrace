@@ -21,4 +21,8 @@ SELECT pgtrace_reset_known();
 SELECT pgtrace_reset();
 SELECT 1/(g-g) AS err_marker_known FROM generate_series(1,1) g;
 SELECT is_new, calls, errors FROM pgtrace_query_stats WHERE query LIKE '%err_marker_known%' AND query NOT LIKE '%pgtrace_query_stats%';
+-- A repeated failure is known, just like a second successful execution.
+\pset format unaligned
+SELECT 1/(g-g) AS err_marker_known FROM generate_series(1,1) g;
+SELECT is_new, calls, errors FROM pgtrace_query_stats WHERE query LIKE '%err_marker_known%' AND query NOT LIKE '%pgtrace_query_stats%';
 SELECT known_dropped = 0 AS dropped_ok FROM pgtrace_metrics;

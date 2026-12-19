@@ -15,3 +15,14 @@ INSERT INTO t1 VALUES (1);
 SELECT c1 FROM t1;
 SELECT query FROM pgtrace_query_stats WHERE query ILIKE '%from t1%';
 DROP TABLE t1;
+-- With queryId disabled, case-sensitive quoted names still distinguish queries.
+SET compute_query_id = off;
+CREATE TEMP TABLE fallback_identifiers ("Stock""Code" integer, "stock""code" integer);
+SET application_name = 'quoted_identifiers';
+SELECT count("Stock""Code") FROM fallback_identifiers \gset
+SELECT count("stock""code") FROM fallback_identifiers \gset
+RESET application_name;
+RESET compute_query_id;
+\pset format unaligned
+SELECT count(*) AS entries, sum(calls) AS calls
+FROM pgtrace_query_stats WHERE last_app_name = 'quoted_identifiers';

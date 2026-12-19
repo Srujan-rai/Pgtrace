@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- Cursor row totals and audit events now include earlier fetches. Scan ratios include rows rejected during index rechecks, and audit events identify `MERGE`.
+- A repeated failed query clears `is_new` once its fingerprint is known. `pgtrace_reset()` clears `known_dropped` and keeps the known fingerprints.
+- With `compute_query_id = off`, fallback fingerprints preserve case and whitespace in quoted identifiers. Statements affected by this correction can acquire a new fingerprint after upgrading.
+- Repeated executions reuse cached query text and lock addresses. Normalizing a statement in a SQL batch scans only that statement, and the saver allocates snapshot buffers according to the number of live entries.
+
 ## [0.5.0] - 2026-12-15
 
 ### Added

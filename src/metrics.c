@@ -186,11 +186,8 @@ PGDLLEXPORT Datum pgtrace_internal_latency(PG_FUNCTION_ARGS)
         bool nulls[2] = {false, false};
         int i = funcctx->call_cntr;
         HeapTuple tuple;
-        MemoryContext oldcxt;
 
-        oldcxt = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
         values[0] = PointerGetDatum(cstring_to_text(state->labels[i]));
-        MemoryContextSwitchTo(oldcxt);
 
         values[1] = UInt64GetDatum(state->counts[i]);
 
@@ -287,7 +284,6 @@ PGDLLEXPORT Datum pgtrace_internal_query_stats(PG_FUNCTION_ARGS)
         double p95_ms = 0.0;
         double p99_ms = 0.0;
         uint32 sample_count = entry->sample_count;
-        MemoryContext oldcxt;
 
         values[0] = UInt64GetDatum(entry->fingerprint);
         values[1] = UInt64GetDatum(entry->calls);
@@ -312,29 +308,25 @@ PGDLLEXPORT Datum pgtrace_internal_query_stats(PG_FUNCTION_ARGS)
 
         values[12] = UInt64GetDatum(entry->total_rows_returned);
 
-        oldcxt = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
         values[13] = PointerGetDatum(cstring_to_text(entry->last_app_name));
         values[14] = PointerGetDatum(cstring_to_text(entry->last_user));
         values[15] = PointerGetDatum(cstring_to_text(entry->last_database));
         values[16] = PointerGetDatum(cstring_to_text(entry->last_request_id));
-        MemoryContextSwitchTo(oldcxt);
 
         if (sample_count > 0)
         {
-            double *samples = palloc(sizeof(double) * sample_count);
-            memcpy(samples, entry->latency_samples, sizeof(double) * sample_count);
+            /* This is a private snapshot, so the sample ring can be sorted in place. */
+            double *samples = entry->latency_samples;
+
             qsort(samples, sample_count, sizeof(double), compare_doubles);
             p95_ms = calculate_percentile(samples, sample_count, 95.0);
             p99_ms = calculate_percentile(samples, sample_count, 99.0);
-            pfree(samples);
         }
 
         values[17] = Float8GetDatum(p95_ms);
         values[18] = Float8GetDatum(p99_ms);
 
-        oldcxt = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
         values[19] = PointerGetDatum(cstring_to_text(query_text));
-        MemoryContextSwitchTo(oldcxt);
 
         tuple = heap_form_tuple(funcctx->tuple_desc, values, nulls);
         SRF_RETURN_NEXT(funcctx, HeapTupleGetDatum(tuple));
@@ -355,7 +347,7 @@ PG_FUNCTION_INFO_V1(pgtrace_reset_known);
 
 PGDLLEXPORT Datum pgtrace_reset_known(PG_FUNCTION_ARGS)
 {
-    pgtrace_known_reset();
+    pgtrace_known_reset(true);
     PG_RETURN_VOID();
 }
 
@@ -364,6 +356,7 @@ PG_FUNCTION_INFO_V1(pgtrace_reset);
 PGDLLEXPORT Datum pgtrace_reset(PG_FUNCTION_ARGS)
 {
     pgtrace_hash_reset();
+    pgtrace_known_reset(false);
     pgtrace_slow_query_reset();
     pgtrace_error_reset();
     pgtrace_audit_reset();
@@ -477,22 +470,17 @@ PGDLLEXPORT Datum pgtrace_internal_failing_queries(PG_FUNCTION_ARGS)
         char *query_text = state->texts[funcctx->call_cntr];
         HeapTuple tuple;
         ErrorTrackEntry *entry = &snapshot[funcctx->call_cntr];
-        MemoryContext oldcxt;
 
         values[0] = UInt64GetDatum(entry->fingerprint);
 
-        oldcxt = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
         values[1] = PointerGetDatum(cstring_to_text(unpack_sql_state((int)entry->sqlstate)));
-        MemoryContextSwitchTo(oldcxt);
 
         values[2] = UInt64GetDatum(entry->error_count);
         values[3] = TimestampTzGetDatum(entry->last_error_at);
 
         if (query_text)
         {
-            oldcxt = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
             values[4] = PointerGetDatum(cstring_to_text(query_text));
-            MemoryContextSwitchTo(oldcxt);
         }
         else
             nulls[4] = true;
@@ -579,24 +567,19 @@ PGDLLEXPORT Datum pgtrace_internal_slow_queries(PG_FUNCTION_ARGS)
         char *query_text = state->texts[funcctx->call_cntr];
         HeapTuple tuple;
         SlowQueryEntry *entry = &snapshot[funcctx->call_cntr];
-        MemoryContext oldcxt;
 
         values[0] = UInt64GetDatum(entry->fingerprint);
         values[1] = Float8GetDatum(entry->duration_ms);
         values[2] = TimestampTzGetDatum(entry->timestamp);
 
-        oldcxt = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
         values[3] = PointerGetDatum(cstring_to_text(entry->application_name));
         values[4] = PointerGetDatum(cstring_to_text(entry->user));
-        MemoryContextSwitchTo(oldcxt);
 
         values[5] = Int64GetDatum(entry->rows_processed);
 
         if (query_text)
         {
-            oldcxt = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
             values[6] = PointerGetDatum(cstring_to_text(query_text));
-            MemoryContextSwitchTo(oldcxt);
         }
         else
             nulls[6] = true;
@@ -614,7 +597,6 @@ PGDLLEXPORT Datum pgtrace_internal_audit_events(PG_FUNCTION_ARGS)
 {
     FuncCallContext *funcctx;
     AuditEvent *snapshot;
-    uint32 *num_entries_ptr;
 
     if (SRF_IS_FIRSTCALL())
     {
@@ -655,10 +637,7 @@ PGDLLEXPORT Datum pgtrace_internal_audit_events(PG_FUNCTION_ARGS)
         }
 
         funcctx->user_fctx = snapshot;
-        num_entries_ptr = palloc(sizeof(uint32));
-        *num_entries_ptr = count;
         funcctx->max_calls = count;
-        funcctx->attinmeta = (AttInMetadata *)num_entries_ptr;
 
         MemoryContextSwitchTo(oldcontext);
     }
@@ -672,37 +651,37 @@ PGDLLEXPORT Datum pgtrace_internal_audit_events(PG_FUNCTION_ARGS)
         bool nulls[7] = {false, false, false, false, false, false, false};
         HeapTuple tuple;
         AuditEvent *entry = &snapshot[funcctx->call_cntr];
-        char op_type_str[32];
-        MemoryContext oldcxt;
+        const char *op_type_str;
 
         values[0] = UInt64GetDatum(entry->fingerprint);
 
         switch (entry->op_type)
         {
         case AUDIT_SELECT:
-            snprintf(op_type_str, sizeof(op_type_str), "SELECT");
+            op_type_str = "SELECT";
             break;
         case AUDIT_INSERT:
-            snprintf(op_type_str, sizeof(op_type_str), "INSERT");
+            op_type_str = "INSERT";
             break;
         case AUDIT_UPDATE:
-            snprintf(op_type_str, sizeof(op_type_str), "UPDATE");
+            op_type_str = "UPDATE";
             break;
         case AUDIT_DELETE:
-            snprintf(op_type_str, sizeof(op_type_str), "DELETE");
+            op_type_str = "DELETE";
+            break;
+        case AUDIT_MERGE:
+            op_type_str = "MERGE";
             break;
         case AUDIT_DDL:
-            snprintf(op_type_str, sizeof(op_type_str), "DDL");
+            op_type_str = "DDL";
             break;
         default:
-            snprintf(op_type_str, sizeof(op_type_str), "UNKNOWN");
+            op_type_str = "UNKNOWN";
         }
 
-        oldcxt = MemoryContextSwitchTo(funcctx->multi_call_memory_ctx);
         values[1] = PointerGetDatum(cstring_to_text(op_type_str));
         values[2] = PointerGetDatum(cstring_to_text(entry->user));
         values[3] = PointerGetDatum(cstring_to_text(entry->database));
-        MemoryContextSwitchTo(oldcxt);
 
         values[4] = Int64GetDatum(entry->rows_affected);
         values[5] = Float8GetDatum(entry->duration_ms);

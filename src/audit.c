@@ -6,6 +6,7 @@
 #include "audit.h"
 
 AuditEventBuffer *pgtrace_audit_buffer = NULL;
+static LWLock *audit_lock = NULL;
 
 void pgtrace_audit_request_shmem(void)
 {
@@ -30,6 +31,7 @@ void pgtrace_audit_startup(void)
     }
 
     LWLockRelease(AddinShmemInitLock);
+    audit_lock = &GetNamedLWLockTranche("pgtrace_audit")->lock;
 }
 
 void pgtrace_audit_record(uint64 fingerprint, AuditOpType op_type,
@@ -37,13 +39,11 @@ void pgtrace_audit_record(uint64 fingerprint, AuditOpType op_type,
                           int64 rows_affected, double duration_ms)
 {
     AuditEvent *entry;
-    LWLockPadded *lock;
 
     if (!pgtrace_audit_buffer)
         return;
 
-    lock = GetNamedLWLockTranche("pgtrace_audit");
-    LWLockAcquire(&lock->lock, LW_EXCLUSIVE);
+    LWLockAcquire(audit_lock, LW_EXCLUSIVE);
 
     entry = &pgtrace_audit_buffer->entries[pgtrace_audit_buffer->write_pos];
 
@@ -54,58 +54,40 @@ void pgtrace_audit_record(uint64 fingerprint, AuditOpType op_type,
     entry->timestamp = GetCurrentTimestamp();
     entry->valid = true;
 
-    if (user)
-        snprintf(entry->user, sizeof(entry->user), "%s", user);
-    else
-        entry->user[0] = '\0';
-
-    if (database)
-        snprintf(entry->database, sizeof(entry->database), "%s", database);
-    else
-        entry->database[0] = '\0';
+    strlcpy(entry->user, user ? user : "", sizeof(entry->user));
+    strlcpy(entry->database, database ? database : "", sizeof(entry->database));
 
     pgtrace_audit_buffer->total_events++;
 
     pgtrace_audit_buffer->write_pos =
         (pgtrace_audit_buffer->write_pos + 1) % PGTRACE_AUDIT_BUFFER_SIZE;
 
-    LWLockRelease(&lock->lock);
+    LWLockRelease(audit_lock);
 }
 
 void
 pgtrace_audit_reset(void)
 {
-    LWLockPadded *lock;
-
     if (!pgtrace_audit_buffer)
         return;
 
-    lock = GetNamedLWLockTranche("pgtrace_audit");
-    LWLockAcquire(&lock->lock, LW_EXCLUSIVE);
+    LWLockAcquire(audit_lock, LW_EXCLUSIVE);
     memset(pgtrace_audit_buffer, 0, sizeof(AuditEventBuffer));
-    LWLockRelease(&lock->lock);
+    LWLockRelease(audit_lock);
 }
 
 uint32
 pgtrace_audit_count(void)
 {
-    uint32 count = 0;
-    uint32 i;
-    LWLockPadded *lock;
+    uint32 count;
 
     if (!pgtrace_audit_buffer)
         return 0;
 
-    lock = GetNamedLWLockTranche("pgtrace_audit");
-    LWLockAcquire(&lock->lock, LW_SHARED);
+    LWLockAcquire(audit_lock, LW_SHARED);
 
-    for (i = 0; i < PGTRACE_AUDIT_BUFFER_SIZE; i++)
-    {
-        if (pgtrace_audit_buffer->entries[i].valid)
-            count++;
-    }
-
-    LWLockRelease(&lock->lock);
+    count = (uint32)Min(pgtrace_audit_buffer->total_events, PGTRACE_AUDIT_BUFFER_SIZE);
+    LWLockRelease(audit_lock);
 
     return count;
 }

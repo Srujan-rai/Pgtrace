@@ -13,6 +13,7 @@
  */
 PgTraceKnown *pgtrace_known = NULL;
 
+static LWLock *known_lock = NULL;
 static KnownEntry *known_slots = NULL;
 static uint32 known_table_size = 0;
 
@@ -53,14 +54,9 @@ pgtrace_known_startup(void)
         memset(pgtrace_known, 0, size);
     LWLockRelease(AddinShmemInitLock);
 
+    known_lock = &GetNamedLWLockTranche("pgtrace_known")->lock;
     known_table_size = (uint32)(2 * pgtrace_max_known_queries);
     known_slots = (KnownEntry *)((char *)pgtrace_known + known_header_size());
-}
-
-static LWLock *
-known_lock(void)
-{
-    return &GetNamedLWLockTranche("pgtrace_known")->lock;
 }
 
 /*
@@ -97,7 +93,6 @@ known_insert_locked(uint64 fingerprint, TimestampTz first_seen, bool *added)
 bool
 pgtrace_known_note(uint64 fingerprint)
 {
-    LWLock *lock;
     bool added;
     bool present;
     uint32 bucket;
@@ -108,30 +103,29 @@ pgtrace_known_note(uint64 fingerprint)
         return false;
 
     /* Fast path: shared lock, already known. */
-    lock = known_lock();
     bucket = (uint32)(fingerprint % known_table_size);
-    LWLockAcquire(lock, LW_SHARED);
+    LWLockAcquire(known_lock, LW_SHARED);
     for (i = 0; i < known_table_size; i++)
     {
         KnownEntry *e = &known_slots[(bucket + i) % known_table_size];
 
         if (e->fingerprint == fingerprint)
         {
-            LWLockRelease(lock);
+            LWLockRelease(known_lock);
             return false;
         }
         if (e->fingerprint == 0)
             break;
     }
-    LWLockRelease(lock);
+    LWLockRelease(known_lock);
 
     /* Read the clock only when inserting, and outside the lock. */
     now = GetCurrentTimestamp();
-    LWLockAcquire(lock, LW_EXCLUSIVE);
+    LWLockAcquire(known_lock, LW_EXCLUSIVE);
     present = known_insert_locked(fingerprint, now, &added);
     if (!present)
         pgtrace_known->dropped++;
-    LWLockRelease(lock);
+    LWLockRelease(known_lock);
 
     /* Raced with another backend that added it first: not new for us. */
     if (present && !added)
@@ -143,103 +137,86 @@ uint64
 pgtrace_known_count(void)
 {
     uint64 n;
-    LWLock *lock;
 
     if (!pgtrace_known)
         return 0;
-    lock = known_lock();
-    LWLockAcquire(lock, LW_SHARED);
+    LWLockAcquire(known_lock, LW_SHARED);
     n = pgtrace_known->num_entries;
-    LWLockRelease(lock);
+    LWLockRelease(known_lock);
     return n;
 }
 
 void
-pgtrace_known_reset(void)
+pgtrace_known_reset(bool clear_entries)
 {
-    LWLock *lock;
-
     if (!pgtrace_known)
         return;
-    lock = known_lock();
-    LWLockAcquire(lock, LW_EXCLUSIVE);
-    memset(known_slots, 0, known_slots_size());
-    pgtrace_known->num_entries = 0;
+    LWLockAcquire(known_lock, LW_EXCLUSIVE);
+    if (clear_entries)
+    {
+        memset(known_slots, 0, known_slots_size());
+        pgtrace_known->num_entries = 0;
+    }
     pgtrace_known->dropped = 0;
-    LWLockRelease(lock);
+    LWLockRelease(known_lock);
 }
 
-/*
- * Copies up to max entries into out under the shared lock; sets *n. With nowait,
- * returns false (copying nothing) if the lock is not immediately free: the
- * postmaster has no PGPROC and must never wait.
- */
-static bool
-known_snapshot(KnownEntry *out, uint32 max, bool nowait, uint32 *n)
+/* See pgtrace_hash_snapshot for ownership and failure handling. */
+int
+pgtrace_known_snapshot(KnownEntry **out, bool nowait, uint32 *n)
 {
-    LWLock *lock;
+    uint32 count;
     uint32 i;
 
     *n = 0;
-    if (!pgtrace_known)
-        return true;
-    lock = known_lock();
+    *out = NULL;
     if (nowait)
     {
-        if (!LWLockConditionalAcquire(lock, LW_SHARED))
-            return false;
+        if (!LWLockConditionalAcquire(known_lock, LW_SHARED))
+            return EBUSY;
     }
     else
-        LWLockAcquire(lock, LW_SHARED);
-    for (i = 0; i < known_table_size && *n < max; i++)
+        LWLockAcquire(known_lock, LW_SHARED);
+
+    count = (uint32)pgtrace_known->num_entries;
+    if (count > 0)
+    {
+        *out = malloc((Size)count * sizeof(KnownEntry));
+        if (*out == NULL)
+        {
+            LWLockRelease(known_lock);
+            return ENOMEM;
+        }
+    }
+    for (i = 0; i < known_table_size && *n < count; i++)
         if (known_slots[i].fingerprint != 0)
-            out[(*n)++] = known_slots[i];
-    LWLockRelease(lock);
-    return true;
-}
-
-uint32
-pgtrace_known_snapshot(KnownEntry *out, uint32 max)
-{
-    uint32 n;
-
-    known_snapshot(out, max, false, &n);
-    return n;
-}
-
-bool
-pgtrace_known_snapshot_nowait(KnownEntry *out, uint32 max, uint32 *n)
-{
-    return known_snapshot(out, max, true, n);
+            (*out)[(*n)++] = known_slots[i];
+    LWLockRelease(known_lock);
+    return 0;
 }
 
 bool
 pgtrace_known_insert_loaded(const KnownEntry *e)
 {
-    LWLock *lock;
     bool added;
-    bool ok;
 
     if (!pgtrace_known || e->fingerprint == 0)
         return false;
-    lock = known_lock();
-    LWLockAcquire(lock, LW_EXCLUSIVE);
-    ok = known_insert_locked(e->fingerprint, e->first_seen, &added);
-    LWLockRelease(lock);
-    return ok;
+    LWLockAcquire(known_lock, LW_EXCLUSIVE);
+    known_insert_locked(e->fingerprint, e->first_seen, &added);
+    LWLockRelease(known_lock);
+    return added;
 }
 
 uint64
 pgtrace_known_dropped(void)
 {
     uint64 n;
-    LWLock *lock;
 
     if (!pgtrace_known)
         return 0;
-    lock = known_lock();
-    LWLockAcquire(lock, LW_SHARED);
+    LWLockAcquire(known_lock, LW_SHARED);
     n = pgtrace_known->dropped;
-    LWLockRelease(lock);
+    LWLockRelease(known_lock);
     return n;
 }

@@ -62,6 +62,7 @@ extern PgTraceQueryHash *pgtrace_query_hash;
 Size pgtrace_hash_shmem_size(void);
 void pgtrace_hash_request_shmem(void);
 void pgtrace_hash_startup(void);
+/* norm_text is NULL or already clipped by the parse cache to fit a text slot. */
 void pgtrace_hash_record(uint64 fingerprint, const char *norm_text, double duration_ms,
                          const char *app_name, const char *user_name, const char *db_name,
                          const char *req_id, uint64 rows_scanned, uint64 rows_returned,
@@ -76,6 +77,5 @@ uint64 pgtrace_hash_dropped(void);
 uint64 pgtrace_hash_evicted(void);
 void pgtrace_hash_reset(void);
 double pgtrace_hash_get_baseline_latency(void);
-uint32 pgtrace_hash_snapshot(QueryStats *out, char *texts, uint32 max);
-bool pgtrace_hash_snapshot_nowait(QueryStats *out, char *texts, uint32 max, uint32 *n);
+int pgtrace_hash_snapshot(QueryStats **out, char **texts, bool nowait, uint32 *n);
 bool pgtrace_hash_insert_loaded(const QueryStats *e, const char *text, int text_len);
